@@ -1,0 +1,12 @@
+torch
+bitsandbytes>=0.43
+tokenizers>=0.20
+datasets>=3.0
+datasketch>=1.6
+safetensors>=0.4
+huggingface_hub>=0.25
+pyyaml
+tqdm
+sympy
+pytest
+numpy
