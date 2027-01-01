@@ -1,0 +1,115 @@
+# Stage 5: T4-Safe Supervised Fine-Tuning (SFT) Configuration
+# Follows PLAN.md Section 9 — $0 Budget (100% free/open datasets, single Colab T4)
+
+version: 1
+
+# Optimization & schedule (PLAN.md Section 9)
+optimizer: AdamW8bit
+precision: fp16
+use_fp16: true
+use_grad_scaler: true
+peak_lr: 2.0e-5
+min_lr: 2.0e-6
+warmup_ratio: 0.05
+weight_decay: 0.01
+beta1: 0.9
+beta2: 0.95
+eps: 1.0e-8
+grad_clip: 1.0
+dropout: 0.05
+epochs: 3
+
+# Sequence & batch sizing (T4 16 GB VRAM safe)
+seq_len: 2048
+micro_batch_size: 2
+grad_accum_steps: 16 # effective batch size = 32 sequences
+use_gradient_checkpointing: true
+chunked_ce_size: 1024
+ignore_index: -100
+
+# Logging, evaluation & checkpointing
+eval_interval: 100
+checkpoint_interval: 200
+seed: 42
+base_checkpoint: checkpoints/pretrain/latest.pt
+data_path: data/sft/train.jsonl
+output_dir: checkpoints/sft
+metrics_path: artifacts/sft_metrics.jsonl
+
+# Stage 1 reserved special tokens used in the chat template
+special_tokens:
+  pad: { token: "<|pad|>", id: 0 }
+  bos: { token: "<|bos|>", id: 1 }
+  eos: { token: "<|eos|>", id: 2 }
+  unk: { token: "<|unk|>", id: 3 }
+  system: { token: "<|system|>", id: 4 }
+  user: { token: "<|user|>", id: 5 }
+  assistant: { token: "<|assistant|>", id: 6 }
+  end_turn: { token: "<|end_turn|>", id: 7 }
+  think_start: { token: "<|think_start|>", id: 12 }
+  think_end: { token: "<|think_end|>", id: 13 }
+
+# Default system prompt (PLAN.md Section 9)
+system_prompt: >-
+  You are a precise STEM and programming assistant specializing in Mathematics,
+  Science, Python, C, C++, and JavaScript. Explain reasoning step by step and
+  write clean, correct, runnable code.
+
+# Candidate free/open STEM + code SFT datasets (verify access/license live before use)
+datasets:
+  math:
+    - name: AI-MO/NuminaMath-CoT
+      split: train
+      gated: false
+      license_note: "Open CoT math derivations with boxed final answers"
+    - name: microsoft/orca-math-word-problems-200k
+      split: train
+      gated: false
+      license_note: "Worked math word problem solutions"
+    - name: meta-math/MetaMathQA
+      split: train
+      gated: false
+      license_note: "Augmented math reasoning pairs"
+
+  code:
+    - name: iamtarun/python_code_instructions_18k_alpaca
+      split: train
+      languages: [python]
+      gated: false
+      license_note: "Open Python instruction-following pairs"
+    - name: HuggingFaceH4/CodeAlpaca_20K
+      split: train
+      languages: [python, c, cpp, js]
+      gated: false
+      license_note: "Filter strictly to Python, C, C++, and JavaScript"
+    - name: glaiveai/glaive-code-assistant-v3
+      split: train
+      languages: [python, c, cpp, js]
+      gated: false
+      license_note: "Filter strictly to Python, C, C++, and JavaScript"
+    - name: OpenCoder-LLM/opc-sft-stage2
+      split: educational_instruct
+      languages: [python, c, cpp, js]
+      gated: false
+      license_note: "Optional open SFT slice; verify gating/license live"
+
+  science:
+    - name: camel-ai/physics
+      split: train
+      gated: false
+      license_note: "Step-by-step physics explanations"
+    - name: camel-ai/chemistry
+      split: train
+      gated: false
+      license_note: "Step-by-step chemistry explanations"
+    - name: camel-ai/biology
+      split: train
+      gated: false
+      license_note: "Step-by-step biology explanations"
+
+# Rejection-sampling self-verified SFT-v2 loop (PLAN.md Section 9)
+rejection_sampling:
+  k_candidates: 4
+  verify_domains: [python, c, cpp, js, math]
+  timeout_s: 5.0
+  math_tol: 1.0e-6
