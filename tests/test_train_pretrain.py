@@ -15,6 +15,8 @@ from src.data import ShardDataset, ShardWriter
 from src.model import LlamaForCausalLM
 from src.train_pretrain import (
     PretrainSettings,
+    _block_start,
+    _next_micro_batch,
     assert_no_bf16_on_turing,
     build_optimizer,
     get_cosine_lr,
@@ -294,7 +296,9 @@ def test_rolling_checkpoint_cleanup_and_config_yaml(tmp_path: Path) -> None:
     assert cfg.peak_lr == pytest.approx(6e-4)
     assert cfg.min_lr == pytest.approx(6e-5)
     assert cfg.max_vram_gib == pytest.approx(13.5)
-    assert cfg.max_full_checkpoints == 2
+    assert cfg.warmup_steps == 40
+    assert cfg.max_full_checkpoints == 1
+    assert cfg.save_fp16_snapshot is False
 
     mcfg = _tiny_model_config()
     model = LlamaForCausalLM(mcfg)
@@ -319,3 +323,121 @@ def test_turing_sm75_bf16_forbidden(monkeypatch: pytest.MonkeyPatch) -> None:
         assert_no_bf16_on_turing(torch.device("cuda"), use_bf16=True)
     # fp16 policy (use_bf16=False) passes cleanly
     assert_no_bf16_on_turing(torch.device("cuda"), use_bf16=False)
+
+
+def test_pretrain_30m_config_yaml() -> None:
+    cfg = load_pretrain_settings(Path(__file__).resolve().parent.parent / "configs" / "pretrain_30m_t4.yaml")
+    assert cfg.model_config == "configs/model_30m.yaml"
+    assert cfg.seq_len == 1024
+    assert cfg.micro_batch_size == 16
+    assert cfg.grad_accum_steps == 4
+    assert cfg.max_steps == 4578
+    assert cfg.warmup_steps == 200
+    assert cfg.peak_lr == pytest.approx(1.0e-3)
+    assert cfg.min_lr == pytest.approx(1.0e-4)
+    assert cfg.use_gradient_checkpointing is False
+    assert cfg.chunked_ce_size == 4096
+    assert cfg.save_fp16_snapshot is False
+    assert cfg.max_full_checkpoints == 1
+    assert cfg.perm_seed == 42
+
+
+def test_block_shuffle_unique_per_epoch_and_sequential_when_zero(tmp_path: Path) -> None:
+    shard_dir = tmp_path / "seq_shards"
+    seq_len = 8
+    n_blocks = 16
+    total_tokens = n_blocks * seq_len + 1
+    with ShardWriter(shard_dir, shard_tokens=total_tokens * 2, prefix="blk", tokenizer_sha256="blk") as writer:
+        # Encode monotonically increasing values so block index is identifiable from first token.
+        # Account for ShardWriter BOS/EOS wrapping by reading back actual tokens.
+        writer.add_document(list(range(32, 32 + total_tokens)), domain="python", source_dataset="blk")
+
+    with ShardDataset(shard_dir, seq_len=seq_len, verify_checksum=False) as ds:
+        actual_blocks = (ds.total_tokens - 1) // seq_len
+        expected_starts = [i * seq_len for i in range(actual_blocks)]
+
+        # Shuffled mode (perm_seed != 0): non-sequential permutation covering every block once per epoch.
+        shuffled_starts = [_block_start(pos, ds.total_tokens, seq_len, 42) for pos in range(actual_blocks)]
+        assert shuffled_starts != expected_starts
+        assert sorted(shuffled_starts) == expected_starts
+
+        # _next_micro_batch advances offset monotonically without wrapping and updates epoch.
+        shuf_cursor = {"shard_idx": 0, "token_offset": 0, "epoch": 0, "perm_seed": 42}
+        seen_first_tokens: list[int] = []
+        for _ in range(actual_blocks):
+            x, _y = _next_micro_batch(ds, shuf_cursor, 1, seq_len, torch.device("cpu"))
+            seen_first_tokens.append(int(x[0, 0].item()))
+        assert shuf_cursor["token_offset"] == actual_blocks * seq_len
+        assert shuf_cursor["epoch"] == 1
+        expected_first_tokens = [int(ds.get_tokens(s, s + 1)[0]) for s in shuffled_starts]
+        assert seen_first_tokens == expected_first_tokens
+
+        # Sequential mode (perm_seed == 0): reads blocks in order 0, 1, 2, ...
+        seq_cursor = {"shard_idx": 0, "token_offset": 0, "epoch": 0, "perm_seed": 0}
+        seq_first_tokens: list[int] = []
+        for _ in range(actual_blocks):
+            x, _y = _next_micro_batch(ds, seq_cursor, 1, seq_len, torch.device("cpu"))
+            seq_first_tokens.append(int(x[0, 0].item()))
+        expected_seq_tokens = [int(ds.get_tokens(s, s + 1)[0]) for s in expected_starts]
+        assert seq_first_tokens == expected_seq_tokens
+
+
+def test_lr_scale_checkpoint_roundtrip(tmp_path: Path) -> None:
+    shard_dir = _write_synthetic_shards(tmp_path / "shards", n_tokens=512)
+    out_dir = tmp_path / "ckpts"
+    metrics_path = tmp_path / "metrics.jsonl"
+
+    mcfg = _tiny_model_config()
+    model = LlamaForCausalLM(mcfg)
+    pcfg = PretrainSettings(
+        seq_len=16,
+        micro_batch_size=2,
+        grad_accum_steps=1,
+        peak_lr=1.0e-3,
+        min_lr=1.0e-3,
+        warmup_steps=0,
+        max_steps=3,
+        weight_decay=0.0,
+        use_fp16=False,
+        use_gradient_checkpointing=False,
+        chunked_ce_size=16,
+        eval_interval=100,
+        checkpoint_interval=10,
+        checkpoint_minutes=60,
+        max_full_checkpoints=1,
+        save_fp16_snapshot=False,
+        output_dir=str(out_dir),
+        metrics_path=str(metrics_path),
+        seed=42,
+    )
+    opt = build_optimizer(model, pcfg)
+    ckpt_path = out_dir / "ckpt_step_000001.pt"
+    save_checkpoint(
+        ckpt_path,
+        model,
+        opt,
+        step=1,
+        tokens_seen=32,
+        lr=2.5e-4,
+        lr_scale=0.25,
+        max_full_checkpoints=1,
+        save_fp16=False,
+    )
+
+    reloaded = LlamaForCausalLM(mcfg)
+    loaded_meta = load_checkpoint(ckpt_path, reloaded)
+    assert loaded_meta["lr_scale"] == pytest.approx(0.25)
+
+    with ShardDataset(shard_dir, seq_len=16, verify_checksum=False) as ds:
+        train_pretrain(
+            model=reloaded,
+            dataset=ds,
+            cfg=pcfg,
+            device="cpu",
+            resume_path=ckpt_path,
+        )
+
+    records = [json.loads(line) for line in metrics_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert records[0]["lr"] == pytest.approx(2.5e-4)
+    latest_ckpt = torch.load(out_dir / "latest.pt", map_location="cpu", weights_only=False)
+    assert latest_ckpt["lr_scale"] == pytest.approx(0.25)

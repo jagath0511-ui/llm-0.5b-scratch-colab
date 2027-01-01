@@ -30,7 +30,7 @@ grad_clip: 1.0
 seq_len: 2048
 micro_batch_size: 2
 grad_accum_steps: 32
-warmup_steps: 200
+warmup_steps: 40
 max_steps: 10000
 
 # T4 VRAM protections (expected peak ~7.0-9.0 GiB; hard gate <= 13.5 GiB)
@@ -49,8 +49,8 @@ scaler_collapse_patience: 5
 # Atomic checkpointing & free 15 GB Google Drive quota protection
 checkpoint_interval: 250
 checkpoint_minutes: 20
-max_full_checkpoints: 2
-save_fp16_snapshot: true
+max_full_checkpoints: 1
+save_fp16_snapshot: false
 
 # Reproducibility
 seed: 42

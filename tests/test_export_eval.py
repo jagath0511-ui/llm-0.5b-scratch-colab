@@ -226,18 +226,21 @@ def test_evaluate_code_tasks_deterministic() -> None:
             "task_id": "py_pass",
             "domain": "python",
             "prompt": "print 6",
+            "test_code": "assert True",
             "expected_stdout": "6",
         },
         {
             "task_id": "py_syntax_err",
             "domain": "python",
             "prompt": "broken",
+            "test_code": "assert True",
             "expected_stdout": "0",
         },
         {
             "task_id": "py_wrong_out",
             "domain": "python",
             "prompt": "wrong",
+            "test_code": "assert True",
             "expected_stdout": "42",
         },
     ]

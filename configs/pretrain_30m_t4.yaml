@@ -1,0 +1,57 @@
+# Stage 4: T4-Safe 30M Deep-Training Pretraining Configuration
+# Target hardware: Single free Google Colab NVIDIA T4 (16 GB VRAM, Turing sm_75)
+# Hard rule: Turing sm_75 has NO native bf16 Tensor Cores -> fp16 + GradScaler ONLY.
+
+model_config: configs/model_30m.yaml
+tokenizer_path: artifacts/tokenizer/tokenizer.json
+data_dir: data/shards
+val_data_dir: data/val_shards
+output_dir: checkpoints/pretrain_30m
+drive_checkpoint_dir: /content/drive/MyDrive/llm-0.5b-scratch/checkpoints_30m
+metrics_path: artifacts/metrics_30m.jsonl
+
+# Precision policy (NEVER enable bf16 on Turing sm_75)
+precision: fp16
+use_fp16: true
+use_bf16: false
+use_grad_scaler: true
+
+# Optimizer: bitsandbytes AdamW8bit on CUDA (CPU fallback: torch.optim.AdamW)
+optimizer: adamw8bit
+beta1: 0.9
+beta2: 0.95
+eps: 1.0e-8
+peak_lr: 1.0e-3
+min_lr: 1.0e-4
+weight_decay: 0.1
+grad_clip: 1.0
+
+# Schedule & batch geometry (16 * 4 * 1024 = 65,536 tokens/step)
+seq_len: 1024
+micro_batch_size: 16
+grad_accum_steps: 4
+warmup_steps: 200
+max_steps: 4578
+
+# T4 VRAM protections (30M fits easily without gradient checkpointing)
+use_gradient_checkpointing: false
+chunked_ce_size: 4096
+max_vram_gib: 13.5
+
+# Evaluation, monitoring & auto-recovery
+eval_interval: 250
+max_eval_batches: 10
+spike_factor: 3.0
+spike_window: 20
+scaler_collapse_threshold: 1.0
+scaler_collapse_patience: 5
+
+# Atomic checkpointing & free 15 GB Google Drive quota protection
+checkpoint_interval: 250
+checkpoint_minutes: 20
+max_full_checkpoints: 1
+save_fp16_snapshot: false
+
+# Reproducibility & deterministic block-level shard shuffling
+seed: 42
+perm_seed: 42

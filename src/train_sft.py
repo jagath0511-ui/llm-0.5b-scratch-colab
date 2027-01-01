@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 from functools import partial
+import hashlib
 import json
 import logging
 import math
@@ -134,12 +135,16 @@ def encode_sft_example(
     tokenizer: Any,
     example: Mapping[str, Any],
     max_seq_len: int = 2048,
+    *,
+    truncate: bool = False,
 ) -> tuple[list[int], list[int]]:
     """Tokenize an SFT example with completion-only loss masking.
 
     Sets ``labels = -100`` for every token before ``<|assistant|>`` (system, user,
     and prompt tokens) and keeps ``label == input_id`` strictly on tokens from
-    ``<|assistant|>`` through ``<|eos|>``.
+    ``<|assistant|>`` through ``<|eos|>``. By default examples are NOT truncated
+    so ``<|eos|>`` is never silently dropped; callers should drop over-length
+    examples (see :class:`SFTDataset`).
     """
     if max_seq_len <= 0:
         raise ValueError(f"max_seq_len must be > 0, got {max_seq_len}")
@@ -156,7 +161,7 @@ def encode_sft_example(
     input_ids = prompt_ids + completion_ids
     labels = [IGNORE_INDEX] * len(prompt_ids) + list(completion_ids)
 
-    if len(input_ids) > max_seq_len:
+    if truncate and len(input_ids) > max_seq_len:
         input_ids = input_ids[:max_seq_len]
         labels = labels[:max_seq_len]
 
@@ -172,18 +177,30 @@ class SFTDataset(Dataset):
         tokenizer: Any,
         max_seq_len: int = 2048,
         drop_empty_completion: bool = False,
+        drop_over_length: bool = True,
     ) -> None:
         self.max_seq_len = max_seq_len
+        self.dropped_over_length = 0
         self.samples: list[tuple[list[int], list[int]]] = []
         for ex in examples:
             input_ids, labels = encode_sft_example(
                 tokenizer=tokenizer,
                 example=ex,
                 max_seq_len=max_seq_len,
+                truncate=not drop_over_length,
             )
+            if drop_over_length and len(input_ids) > max_seq_len:
+                self.dropped_over_length += 1
+                continue
             if drop_empty_completion and all(lbl == IGNORE_INDEX for lbl in labels):
                 continue
             self.samples.append((input_ids, labels))
+        if self.dropped_over_length > 0:
+            logger.info(
+                "Dropped %d over-length SFT examples (> %d tokens) to preserve EOS",
+                self.dropped_over_length,
+                max_seq_len,
+            )
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -343,6 +360,39 @@ def load_sft_jsonl(path: str | Path) -> list[dict[str, Any]]:
                 raise ValueError(f"Expected JSON object in {target}, got {type(item).__name__}")
             records.append(item)
     return records
+
+
+def split_by_problem_id(
+    records: Sequence[Mapping[str, Any]],
+    eval_ratio: float = 0.1,
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministically split SFT records into ``(train, eval)`` grouped by problem.
+
+    Groups by ``problem_id`` when present and non-empty, falling back to
+    whitespace-normalized ``instruction`` / ``prompt`` text. Uses SHA-256 so
+    splitting is stable across Python processes and record ordering.
+    """
+    if not (0.0 <= eval_ratio < 1.0):
+        raise ValueError(f"eval_ratio must be in [0.0, 1.0), got {eval_ratio}")
+
+    train_records: list[dict[str, Any]] = []
+    eval_records: list[dict[str, Any]] = []
+    for rec in records:
+        raw_pid = rec.get("problem_id")
+        if raw_pid is not None and str(raw_pid).strip():
+            group_key = f"pid:{str(raw_pid).strip()}"
+        else:
+            inst = str(rec.get("instruction", rec.get("prompt", "")))
+            norm_inst = " ".join(inst.lower().split())
+            group_key = f"inst:{norm_inst}"
+        digest = hashlib.sha256(f"{seed}:{group_key}".encode("utf-8")).digest()
+        bucket = int.from_bytes(digest[:8], "big") / float(1 << 64)
+        if eval_ratio > 0.0 and bucket < eval_ratio:
+            eval_records.append(dict(rec))
+        else:
+            train_records.append(dict(rec))
+    return train_records, eval_records
 
 
 def set_seed(seed: int) -> None:
@@ -543,6 +593,7 @@ def train_sft(
     pad_token_id: int = PAD_TOKEN_ID,
     metrics_path: str | Path | None = None,
     use_adamw_8bit: bool = True,
+    resume_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run T4-safe completion-only SFT with CPU fallback for unit tests."""
     if len(train_dataset) == 0:
@@ -604,9 +655,23 @@ def train_sft(
     current_lr = cfg.learning_rate
     start_time = time.monotonic()
 
+    if resume_path is not None:
+        ckpt_target = Path(resume_path)
+        if not ckpt_target.is_file():
+            raise FileNotFoundError(f"SFT resume checkpoint not found: {ckpt_target}")
+        ckpt = torch.load(ckpt_target, map_location=target_device, weights_only=False)
+        model.load_state_dict(ckpt["model"], strict=True)
+        if ckpt.get("optimizer") is not None:
+            optimizer.load_state_dict(ckpt["optimizer"])
+        if scaler is not None and ckpt.get("scaler") is not None:
+            scaler.load_state_dict(ckpt["scaler"])
+        global_step = int(ckpt.get("step", 0))
+        current_epoch = int(ckpt.get("epoch", 0))
+        current_lr = float(ckpt.get("lr", cfg.learning_rate))
+
     optimizer.zero_grad(set_to_none=True)
 
-    epoch = 0
+    epoch = current_epoch
     while global_step < total_steps and (max_steps is not None or epoch < cfg.epochs):
         current_epoch = epoch
         micro_batches = list(loader)
@@ -748,6 +813,15 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--data-path", default=None, help="Override JSONL training data path")
     parser.add_argument("--output-dir", default=None, help="Override checkpoint output directory")
     parser.add_argument("--base-checkpoint", default=None, help="Override pretrained checkpoint path")
+    parser.add_argument("--metrics-path", default=None, help="Override JSONL metrics output path")
+    parser.add_argument("--eval-ratio", type=float, default=0.1, help="Problem-grouped validation split ratio")
+    parser.add_argument(
+        "--resume",
+        nargs="?",
+        const="AUTO",
+        default=None,
+        help="Resume SFT from checkpoint path (or <output-dir>/latest.pt if no path given)",
+    )
     parser.add_argument("--max-steps", type=int, default=None, help="Optional cap on optimizer steps")
     parser.add_argument("--device", default=None, help="Override device (cuda or cpu)")
     return parser.parse_args(argv)
@@ -763,32 +837,78 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.base_checkpoint is not None:
         sft_cfg.base_checkpoint = args.base_checkpoint
 
+    resume_path: Path | None = None
+    if args.resume is not None:
+        if args.resume == "AUTO":
+            candidate = Path(sft_cfg.output_dir) / "latest.pt"
+            if not candidate.is_file():
+                raise FileNotFoundError(f"--resume requested but no checkpoint found at {candidate}")
+            resume_path = candidate
+        else:
+            candidate = Path(args.resume)
+            if not candidate.is_file():
+                raise FileNotFoundError(f"--resume checkpoint not found: {candidate}")
+            resume_path = candidate
+
     model_cfg: ModelConfig = load_model_config(args.model_config)
     model_cfg.dropout = sft_cfg.dropout
     model_cfg.use_gradient_checkpointing = sft_cfg.use_gradient_checkpointing
     model_cfg.chunked_ce_size = sft_cfg.chunked_ce_size
 
     model = LlamaForCausalLM(model_cfg)
-    base_ckpt = Path(sft_cfg.base_checkpoint)
-    if base_ckpt.is_file():
-        state = torch.load(base_ckpt, map_location="cpu", weights_only=False)
-        model_state = state["model"] if isinstance(state, dict) and "model" in state else state
-        model.load_state_dict(model_state, strict=True)
+    if resume_path is None:
+        if sft_cfg.base_checkpoint:
+            base_ckpt = Path(sft_cfg.base_checkpoint)
+            if not base_ckpt.is_file():
+                raise FileNotFoundError(
+                    f"Base checkpoint not found: {base_ckpt}. Refusing to train SFT from random weights."
+                )
+            state = torch.load(base_ckpt, map_location="cpu", weights_only=False)
+            model_state = state["model"] if isinstance(state, dict) and "model" in state else state
+            model.load_state_dict(model_state, strict=True)
 
     tokenizer = STEMTokenizer.load(args.tokenizer)
     examples = load_sft_jsonl(sft_cfg.data_path)
-    dataset = SFTDataset(
-        examples=examples,
+    train_examples, val_examples = split_by_problem_id(
+        examples,
+        eval_ratio=args.eval_ratio,
+        seed=sft_cfg.seed,
+    )
+    train_dataset = SFTDataset(
+        examples=train_examples,
         tokenizer=tokenizer,
         max_seq_len=sft_cfg.seq_len,
         drop_empty_completion=True,
+        drop_over_length=True,
     )
+    val_dataset = (
+        SFTDataset(
+            examples=val_examples,
+            tokenizer=tokenizer,
+            max_seq_len=sft_cfg.seq_len,
+            drop_empty_completion=True,
+            drop_over_length=True,
+        )
+        if val_examples
+        else None
+    )
+    if val_dataset is not None and len(val_dataset) == 0:
+        val_dataset = None
+
     summary = train_sft(
         model=model,
-        train_dataset=dataset,
+        train_dataset=train_dataset,
         cfg=sft_cfg,
+        val_dataset=val_dataset,
         device=args.device,
         max_steps=args.max_steps,
+        metrics_path=args.metrics_path,
+        resume_path=resume_path,
+    )
+    summary["train_examples"] = len(train_dataset)
+    summary["val_examples"] = len(val_dataset) if val_dataset is not None else 0
+    summary["dropped_over_length"] = train_dataset.dropped_over_length + (
+        val_dataset.dropped_over_length if val_dataset is not None else 0
     )
     print(json.dumps(summary, indent=2))
     return 0

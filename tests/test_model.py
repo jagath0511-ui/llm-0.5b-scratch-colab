@@ -256,6 +256,17 @@ def test_7_chunked_ce_loss_equivalence() -> None:
     assert torch.isfinite(zero_loss).item()
 
 
+def test_model_30m_exact_parameter_count() -> None:
+    """Verify configs/model_30m.yaml has exact parameter count == 31,466,880."""
+    cfg_path = REPO_ROOT / "configs" / "model_30m.yaml"
+    cfg = load_model_config(cfg_path)
+    assert cfg.expected_param_count() == 31_466_880
+
+    with torch.device("meta"):
+        model = LlamaForCausalLM(cfg)
+    assert count_params(model, deduplicate_tied=True) == 31_466_880
+
+
 def test_8_overfit_tiny_batch() -> None:
     """Test 8: Overfit tiny synthetic batch (16 tokens x 200 steps -> loss < 0.05)."""
     torch.manual_seed(11)

@@ -22,6 +22,8 @@ from src.train_sft import (
     filter_verified_candidates,
     format_sft_example,
     load_sft_config,
+    main as sft_main,
+    split_by_problem_id,
     train_sft,
 )
 
@@ -143,12 +145,17 @@ def test_completion_only_masking_and_padding(tiny_tokenizer: STEMTokenizer) -> N
         assert torch.all(batch["attention_mask"][0, len(ids_s) :] == 0)
     assert torch.all(batch["attention_mask"][0, : len(ids_s)] == 1)
 
-    # Truncation respects max_seq_len while keeping masking invariant.
-    trunc_ids, trunc_labels = encode_sft_example(tiny_tokenizer, ex_short, max_seq_len=asst_idx_s + 3)
-    assert len(trunc_ids) == asst_idx_s + 3
-    assert len(trunc_labels) == asst_idx_s + 3
-    assert all(lbl == IGNORE_INDEX for lbl in trunc_labels[:asst_idx_s])
-    assert trunc_labels[asst_idx_s:] == trunc_ids[asst_idx_s:]
+    # Over-length examples are NOT silently truncated so EOS is never lost.
+    untrunc_ids, untrunc_labels = encode_sft_example(tiny_tokenizer, ex_short, max_seq_len=asst_idx_s + 3)
+    assert len(untrunc_ids) == len(ids_s)
+    assert untrunc_ids[-1] == eos_id
+    assert untrunc_labels[-1] == eos_id
+
+    # SFTDataset drops over-length examples instead of truncating them.
+    ds_drop = SFTDataset([ex_short, ex_long], tokenizer=tiny_tokenizer, max_seq_len=len(ids_s))
+    assert len(ds_drop) == 1
+    assert ds_drop.dropped_over_length == 1
+    assert int(ds_drop[0]["input_ids"][-1].item()) == eos_id
 
 
 def test_filter_verified_candidates_python_and_math() -> None:
@@ -252,3 +259,49 @@ def test_cpu_sft_smoke_run_3_steps(tmp_path: Path, tiny_tokenizer: STEMTokenizer
     assert "model" in ckpt and "optimizer" in ckpt
     reloaded = LlamaForCausalLM(model_cfg)
     reloaded.load_state_dict(ckpt["model"], strict=True)
+
+
+def test_main_raises_on_missing_base_checkpoint(tmp_path: Path) -> None:
+    missing_ckpt = tmp_path / "does_not_exist.pt"
+    with pytest.raises(FileNotFoundError, match="Refusing to train SFT"):
+        sft_main(
+            [
+                "--sft-config",
+                "configs/sft_t4.yaml",
+                "--model-config",
+                "configs/model_30m.yaml",
+                "--base-checkpoint",
+                str(missing_ckpt),
+            ]
+        )
+
+
+def test_split_by_problem_id_deterministic_and_grouped() -> None:
+    records = [
+        {"problem_id": f"prob_{i}", "instruction": f"Solve {i}", "response": f"ans {i}"}
+        for i in range(40)
+    ]
+    # Add duplicate problem_id variants and normalized-instruction duplicates.
+    records.append({"problem_id": "prob_3", "instruction": "Solve 3 alt", "response": "ans 3 alt"})
+    records.append({"problem_id": "prob_7", "instruction": "Solve 7 alt", "response": "ans 7 alt"})
+    records.append({"instruction": "What is  2 + 2?", "response": "4"})
+    records.append({"instruction": "what is 2 + 2?", "response": "4 (verified)"})
+
+    train_a, eval_a = split_by_problem_id(records, eval_ratio=0.25, seed=42)
+    train_b, eval_b = split_by_problem_id(list(reversed(records)), eval_ratio=0.25, seed=42)
+
+    assert len(eval_a) > 0 and len(train_a) > 0
+    assert len(train_a) + len(eval_a) == len(records)
+
+    train_pids = {r["problem_id"] for r in train_a if "problem_id" in r}
+    eval_pids = {r["problem_id"] for r in eval_a if "problem_id" in r}
+    assert train_pids.isdisjoint(eval_pids)
+
+    # Same split regardless of record order.
+    assert {r["response"] for r in eval_a} == {r["response"] for r in eval_b}
+    assert {r["response"] for r in train_a} == {r["response"] for r in train_b}
+
+    # Normalized instructions without problem_id stay in the same split.
+    in_train = sum(1 for r in train_a if "2 + 2" in r["instruction"])
+    in_eval = sum(1 for r in eval_a if "2 + 2" in r["instruction"])
+    assert (in_train == 2 and in_eval == 0) or (in_train == 0 and in_eval == 2)

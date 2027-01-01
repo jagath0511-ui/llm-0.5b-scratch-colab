@@ -23,6 +23,7 @@ import shutil
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, fields, is_dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -89,6 +90,7 @@ class PretrainSettings:
     save_fp16_snapshot: bool = True
 
     seed: int = 42
+    perm_seed: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -437,6 +439,7 @@ def save_checkpoint(
     tokens_seen: int = 0,
     best_val_loss: float = float("inf"),
     lr: float = 0.0,
+    lr_scale: float = 1.0,
     data_cursor: Mapping[str, Any] | None = None,
     config: Mapping[str, Any] | None = None,
     tokenizer_sha256: str = "",
@@ -448,7 +451,7 @@ def save_checkpoint(
     """Save a complete resumable training checkpoint atomically.
 
     Stores: model, optimizer, scaler, step, tokens_seen, best_val_loss, lr,
-    data_cursor, rng_states, config, and tokenizer_sha256.
+    lr_scale, data_cursor, rng_states, config, and tokenizer_sha256.
     """
     target = Path(path)
     cursor = dict(data_cursor) if data_cursor is not None else {
@@ -465,6 +468,7 @@ def save_checkpoint(
         "tokens_seen": int(tokens_seen),
         "best_val_loss": float(best_val_loss),
         "lr": float(lr),
+        "lr_scale": float(lr_scale),
         "data_cursor": cursor,
         "rng_states": dict(rng_states) if rng_states is not None else capture_rng_states(),
         "config": dict(config) if config is not None else {},
@@ -550,6 +554,17 @@ def _locate_shard_idx(dataset: ShardDataset, token_offset: int) -> int:
     return max(0, len(offsets) - 2)
 
 
+@lru_cache(maxsize=2)
+def _block_order(n: int, seed: int, epoch: int) -> np.ndarray:
+    return np.random.default_rng([seed, epoch]).permutation(n)
+
+
+def _block_start(pos: int, total: int, seq_len: int, seed: int) -> int:
+    n = max(1, (total - 1) // seq_len)
+    epoch, i = divmod(pos, n)
+    return int(_block_order(n, seed, epoch)[i]) * seq_len
+
+
 def _next_micro_batch(
     dataset: ShardDataset,
     data_cursor: dict[str, Any],
@@ -568,19 +583,33 @@ def _next_micro_batch(
     ys: list[np.ndarray] = []
     offset = int(data_cursor.get("token_offset", 0))
     epoch = int(data_cursor.get("epoch", 0))
+    perm_seed = int(data_cursor.get("perm_seed", 0))
 
-    for _ in range(batch_size):
-        if offset + needed > dataset.total_tokens:
-            offset = 0
-            epoch += 1
-        chunk = dataset.get_tokens(offset, offset + needed)
-        xs.append(chunk[:-1])
-        ys.append(chunk[1:])
-        offset += seq_len
+    if perm_seed != 0:
+        n_blocks = max(1, (dataset.total_tokens - 1) // seq_len)
+        for _ in range(batch_size):
+            start = _block_start(offset // seq_len, dataset.total_tokens, seq_len, perm_seed)
+            chunk = dataset.get_tokens(start, start + needed)
+            xs.append(chunk[:-1])
+            ys.append(chunk[1:])
+            offset += seq_len
+        epoch = (offset // seq_len) // n_blocks
+        next_start = _block_start(offset // seq_len, dataset.total_tokens, seq_len, perm_seed)
+        shard_probe = min(next_start, max(0, dataset.total_tokens - 1))
+    else:
+        for _ in range(batch_size):
+            if offset + needed > dataset.total_tokens:
+                offset = 0
+                epoch += 1
+            chunk = dataset.get_tokens(offset, offset + needed)
+            xs.append(chunk[:-1])
+            ys.append(chunk[1:])
+            offset += seq_len
+        shard_probe = min(offset, max(0, dataset.total_tokens - 1))
 
     data_cursor["token_offset"] = offset
     data_cursor["epoch"] = epoch
-    data_cursor["shard_idx"] = _locate_shard_idx(dataset, min(offset, max(0, dataset.total_tokens - 1)))
+    data_cursor["shard_idx"] = _locate_shard_idx(dataset, shard_probe)
 
     x = torch.from_numpy(np.stack(xs, axis=0).astype(np.int64)).to(device, non_blocking=(device.type == "cuda"))
     y = torch.from_numpy(np.stack(ys, axis=0).astype(np.int64)).to(device, non_blocking=(device.type == "cuda"))
@@ -756,6 +785,8 @@ def train_pretrain(
         torch.amp.GradScaler("cuda", enabled=True) if use_scaler else None
     )
 
+    raw_perm_seed = _cfg_get(cfg, "perm_seed", default=None)
+    perm_seed = seed if raw_perm_seed is None else int(raw_perm_seed)
     step = 0
     tokens_seen = 0
     best_val_loss = float("inf")
@@ -763,7 +794,7 @@ def train_pretrain(
         "shard_idx": 0,
         "token_offset": 0,
         "epoch": 0,
-        "perm_seed": seed,
+        "perm_seed": perm_seed,
     }
     lr_scale = 1.0
     last_good_ckpt_path: Path | None = None
@@ -781,6 +812,7 @@ def train_pretrain(
         step = int(ckpt["step"])
         tokens_seen = int(ckpt["tokens_seen"])
         best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+        lr_scale = float(ckpt.get("lr_scale", 1.0))
         data_cursor = dict(ckpt.get("data_cursor", data_cursor))
         last_good_ckpt_path = ckpt_target
 
@@ -977,6 +1009,7 @@ def train_pretrain(
                     tokens_seen=tokens_seen,
                     best_val_loss=best_val_loss,
                     lr=lr,
+                    lr_scale=lr_scale,
                     data_cursor=data_cursor,
                     config=config_snapshot,
                     tokenizer_sha256=tokenizer_sha256,
@@ -1019,6 +1052,7 @@ def train_pretrain(
                 tokens_seen=tokens_seen,
                 best_val_loss=best_val_loss,
                 lr=lr,
+                lr_scale=lr_scale,
                 data_cursor=data_cursor,
                 config=config_snapshot,
                 tokenizer_sha256=tokenizer_sha256,
@@ -1036,6 +1070,7 @@ def train_pretrain(
                 tokens_seen=tokens_seen,
                 best_val_loss=best_val_loss,
                 lr=lr,
+                lr_scale=lr_scale,
                 data_cursor=data_cursor,
                 config=config_snapshot,
                 tokenizer_sha256=tokenizer_sha256,
@@ -1086,7 +1121,13 @@ def train_pretrain(
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Stage 4 T4-safe pretraining loop")
-    parser.add_argument("--config", default="configs/pretrain_t4.yaml", help="Path to pretrain YAML config")
+    parser.add_argument(
+        "--config",
+        "--train-config",
+        dest="config",
+        default="configs/pretrain_t4.yaml",
+        help="Path to pretrain YAML config",
+    )
     parser.add_argument("--model-config", default=None, help="Override model YAML config path")
     parser.add_argument("--data-dir", default=None, help="Override training uint16 shard dir")
     parser.add_argument("--val-dir", default=None, help="Override validation uint16 shard dir")

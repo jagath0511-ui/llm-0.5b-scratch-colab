@@ -5,19 +5,147 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 from fractions import Fraction
+import io
+import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import tokenize
 from typing import Any
 
 MAX_OUTPUT_BYTES = 64 * 1024  # 64 KB
 DEFAULT_TIMEOUT_S = 5.0
+COMPILE_TIMEOUT_S = 30.0
+
+_SANITIZER_OUTPUT_RE = re.compile(
+    r"(?:AddressSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer|"
+    r"runtime error:|SUMMARY:\s*(?:Address|UndefinedBehavior|Leak)Sanitizer)"
+)
+_UNSAFE_MATH_ATTR_RE = re.compile(r"(?:[A-Za-z_]\s*\.|\.\s*[A-Za-z_])")
+_UNSAFE_MATH_TOKEN_RE = re.compile(
+    r"\b(?:import|eval|exec|open|compile|getattr|setattr|delattr|globals|locals|"
+    r"vars|input|breakpoint|system|popen|subprocess|lambda|class|def|del|raise|"
+    r"yield|await|async|builtins|os|sys)\b"
+)
+_MAIN_DEF_RE = re.compile(r"\bmain\s*\(")
+_MAIN_WITH_ARGS_RE = re.compile(r"\bmain\s*\(\s*int\b")
+
+_SYMPY_SUBPROCESS_SCRIPT = r"""
+import ast
+import json
+import math
+import re
+import sys
+
+payload = json.loads(sys.stdin.read())
+pred_norm = payload["pred_norm"]
+ref_norm = payload["ref_norm"]
+tol = float(payload["tol"])
+
+unsafe_attr = re.compile(r"(?:[A-Za-z_]\s*\.|\.\s*[A-Za-z_])")
+unsafe_tok = re.compile(
+    r"\b(?:import|eval|exec|open|compile|getattr|setattr|delattr|globals|locals|"
+    r"vars|input|breakpoint|system|popen|subprocess|lambda|class|def|del|raise|"
+    r"yield|await|async|builtins|os|sys)\b"
+)
+
+for expr in (pred_norm, ref_norm):
+    if "__" in expr or unsafe_attr.search(expr) or unsafe_tok.search(expr):
+        print(json.dumps({"status": "unsafe", "error": "Unsafe math expression rejected"}))
+        sys.exit(0)
+    try:
+        tree = ast.parse(expr.replace("^", "**"), mode="eval")
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if isinstance(
+                node,
+                (
+                    ast.Attribute,
+                    ast.Lambda,
+                    ast.ListComp,
+                    ast.DictComp,
+                    ast.SetComp,
+                    ast.GeneratorExp,
+                    ast.Subscript,
+                ),
+            ):
+                print(json.dumps({"status": "unsafe", "error": f"Disallowed syntax: {type(node).__name__}"}))
+                sys.exit(0)
+            if isinstance(node, ast.Name) and node.id.startswith("_"):
+                print(json.dumps({"status": "unsafe", "error": f"Disallowed identifier: {node.id}"}))
+                sys.exit(0)
+
+try:
+    import sympy
+    from sympy.parsing.sympy_parser import (
+        convert_xor,
+        implicit_multiplication_application,
+        parse_expr,
+        standard_transformations,
+    )
+except ImportError:
+    print(json.dumps({"status": "no_sympy"}))
+    sys.exit(0)
+
+safe_globals = {
+    "__builtins__": {},
+    "Integer": sympy.Integer,
+    "Float": sympy.Float,
+    "Rational": sympy.Rational,
+    "Symbol": sympy.Symbol,
+    "pi": sympy.pi,
+    "E": sympy.E,
+    "I": sympy.I,
+    "oo": sympy.oo,
+    "sqrt": sympy.sqrt,
+    "sin": sympy.sin,
+    "cos": sympy.cos,
+    "tan": sympy.tan,
+    "asin": sympy.asin,
+    "acos": sympy.acos,
+    "atan": sympy.atan,
+    "sinh": sympy.sinh,
+    "cosh": sympy.cosh,
+    "tanh": sympy.tanh,
+    "log": sympy.log,
+    "ln": sympy.log,
+    "exp": sympy.exp,
+    "abs": sympy.Abs,
+    "Abs": sympy.Abs,
+    "floor": sympy.floor,
+    "ceiling": sympy.ceiling,
+    "factorial": sympy.factorial,
+}
+
+transforms = standard_transformations + (
+    implicit_multiplication_application,
+    convert_xor,
+)
+try:
+    p_expr = parse_expr(pred_norm, global_dict=safe_globals, transformations=transforms)
+    r_expr = parse_expr(ref_norm, global_dict=safe_globals, transformations=transforms)
+    diff = sympy.simplify(p_expr - r_expr)
+    if diff == 0 or diff.equals(0) is True:
+        print(json.dumps({"status": "match"}))
+        sys.exit(0)
+    if getattr(diff, "is_number", False):
+        val = complex(diff.evalf())
+        if math.isfinite(val.real) and math.isfinite(val.imag) and abs(val) <= tol:
+            print(json.dumps({"status": "match"}))
+            sys.exit(0)
+    print(json.dumps({"status": "mismatch"}))
+except Exception as exc:
+    print(json.dumps({"status": "parse_error", "error": str(exc)}))
+"""
 
 _DOMAIN_ALIASES: dict[str, str] = {
     "py": "python",
@@ -114,16 +242,145 @@ def _normalize_domain(domain: str) -> str:
     return _DOMAIN_ALIASES.get(key, key)
 
 
+def _strip_python_comments(code: str) -> str:
+    """Remove Python # comments while keeping string literals and code intact."""
+    out: list[str] = []
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(code).readline))
+    except (tokenize.TokenError, IndentationError):
+        return re.sub(r"#.*$", "", code, flags=re.MULTILINE)
+
+    prev_end = (1, 0)
+    for tok in tokens:
+        if tok.type in (tokenize.ENCODING, tokenize.ENDMARKER):
+            continue
+        start_line, start_col = tok.start
+        if start_line > prev_end[0]:
+            out.append("\n" * (start_line - prev_end[0]))
+            out.append(" " * start_col)
+        elif start_col > prev_end[1]:
+            out.append(" " * (start_col - prev_end[1]))
+        if tok.type != tokenize.COMMENT:
+            out.append(tok.string)
+        prev_end = tok.end
+    return "".join(out)
+
+
+def _strip_c_style_comments(code: str, *, allow_backtick: bool = False) -> str:
+    """Remove // and /* */ comments while preserving string/char literals."""
+    out: list[str] = []
+    n = len(code)
+    i = 0
+    while i < n:
+        ch = code[i]
+        # String or character literal
+        if ch in ('"', "'") or (allow_backtick and ch == "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = code[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(code[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+        # Line comment //
+        if ch == "/" and i + 1 < n and code[i + 1] == "/":
+            i += 2
+            while i < n and code[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        # Block comment /* ... */
+        if ch == "/" and i + 1 < n and code[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (code[i] == "*" and code[i + 1] == "/"):
+                if code[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i = min(n, i + 2)
+            out.append(" ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_comments(code: str, norm_lang: str) -> str:
+    if norm_lang == "python":
+        return _strip_python_comments(code)
+    if norm_lang in ("c", "cpp"):
+        return _strip_c_style_comments(code, allow_backtick=False)
+    if norm_lang == "js":
+        return _strip_c_style_comments(code, allow_backtick=True)
+    return code
+
+
 def check_dangerous_code(code: str, lang: str) -> str | None:
-    """Statically screen code for disallowed imports/calls before execution.
+    """Statically screen code (comments stripped) for disallowed imports/calls.
 
     Returns a descriptive error string if blocked, or ``None`` if allowed.
     """
     norm_lang = _normalize_domain(lang)
+    stripped = _strip_comments(code, norm_lang)
     patterns = _LANG_DANGEROUS_PATTERNS.get(norm_lang, _COMMON_DANGEROUS_PATTERNS)
     for label, pattern in patterns:
-        if pattern.search(code):
+        if pattern.search(stripped):
             return f"Blocked dangerous code pattern in {norm_lang}: {label}"
+    return None
+
+
+def _make_sentinel() -> str:
+    return f"__VERIFY_OK_{secrets.token_hex(12)}__"
+
+
+def _extract_and_strip_sentinel(stdout: str, sentinel: str) -> tuple[bool, str]:
+    """Verify sentinel appears at the end of stdout and strip it from returned output."""
+    norm = stdout.replace("\r\n", "\n")
+    trimmed = norm.rstrip("\n")
+    if not trimmed.endswith(sentinel):
+        return False, stdout
+    prefix = trimmed[: -len(sentinel)]
+    if prefix.endswith("\n"):
+        prefix = prefix[:-1]
+    return True, prefix
+
+
+def _check_math_safety(expr: str) -> str | None:
+    """Reject dunder identifiers, attribute access, and unsafe names in math expressions."""
+    if "__" in expr:
+        return "Unsafe math expression rejected: dunder identifier"
+    if _UNSAFE_MATH_ATTR_RE.search(expr):
+        return "Unsafe math expression rejected: attribute access"
+    match = _UNSAFE_MATH_TOKEN_RE.search(expr)
+    if match is not None:
+        return f"Unsafe math expression rejected: disallowed token {match.group(0)!r}"
+    try:
+        tree = ast.parse(expr.replace("^", "**"), mode="eval")
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if isinstance(
+                node,
+                (
+                    ast.Attribute,
+                    ast.Lambda,
+                    ast.ListComp,
+                    ast.DictComp,
+                    ast.SetComp,
+                    ast.GeneratorExp,
+                    ast.Subscript,
+                ),
+            ):
+                return f"Unsafe math expression rejected: disallowed AST node {type(node).__name__}"
+            if isinstance(node, ast.Name) and node.id.startswith("_"):
+                return f"Unsafe math expression rejected: disallowed identifier {node.id!r}"
     return None
 
 
@@ -172,6 +429,8 @@ def _make_preexec_fn(timeout: float) -> Any:
     cpu_limit = max(1, int(math.ceil(timeout)))
 
     def _apply_limits() -> None:
+        # Intentionally do NOT set RLIMIT_AS: AddressSanitizer reserves large
+        # virtual shadow memory and fails immediately if RLIMIT_AS is capped.
         try:
             resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit))
         except (ValueError, OSError):
@@ -238,9 +497,8 @@ def verify_python(
     expected_stdout: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_S,
 ) -> VerificationResult:
-    """Verify Python code in an isolated temp directory using ``sys.executable -I``."""
+    """Verify Python code with required tests and sentinel in an isolated subprocess."""
     start = time.monotonic()
-    full_code = f"{code}\n\n{test_code}" if test_code.strip() else code
 
     blocked = check_dangerous_code(code, "python")
     if blocked is None and test_code.strip():
@@ -255,6 +513,26 @@ def verify_python(
             error=blocked,
             elapsed_s=time.monotonic() - start,
         )
+
+    if not test_code or not test_code.strip():
+        return VerificationResult(
+            passed=False,
+            domain="python",
+            compiled=False,
+            stdout="",
+            stderr="",
+            error="Non-empty test_code is required for python verification",
+            elapsed_s=time.monotonic() - start,
+        )
+
+    sentinel = _make_sentinel()
+    full_code = (
+        f"{code}\n\n"
+        f"{test_code}\n\n"
+        f"import sys as _verify_sys\n"
+        f"_verify_sys.stdout.write('\\n' + {sentinel!r} + '\\n')\n"
+        f"_verify_sys.stdout.flush()\n"
+    )
 
     try:
         compile(full_code, "<verify>", "exec")
@@ -301,24 +579,121 @@ def verify_python(
             error=f"Exited with non-zero status {rc}",
             elapsed_s=elapsed,
         )
-    if not _stdout_matches(stdout, expected_stdout):
+    sentinel_ok, clean_stdout = _extract_and_strip_sentinel(stdout, sentinel)
+    if not sentinel_ok:
         return VerificationResult(
             passed=False,
             domain="python",
             compiled=True,
             stdout=stdout,
             stderr=stderr,
-            error=f"Stdout mismatch: expected {expected_stdout!r}, got {stdout.strip()!r}",
+            error="Verification sentinel missing from stdout (possible early exit)",
+            elapsed_s=elapsed,
+        )
+    if not _stdout_matches(clean_stdout, expected_stdout):
+        return VerificationResult(
+            passed=False,
+            domain="python",
+            compiled=True,
+            stdout=clean_stdout,
+            stderr=stderr,
+            error=f"Stdout mismatch: expected {expected_stdout!r}, got {clean_stdout.strip()!r}",
             elapsed_s=elapsed,
         )
     return VerificationResult(
         passed=True,
         domain="python",
         compiled=True,
-        stdout=stdout,
+        stdout=clean_stdout,
         stderr=stderr,
         error=None,
         elapsed_s=elapsed,
+    )
+
+
+def _wrap_c_family_source(
+    domain: str,
+    code: str,
+    test_code: str,
+    sentinel: str,
+) -> str:
+    """Combine user code, test code, and post-test sentinel for C/C++."""
+    stdio_header = "#include <stdio.h>" if domain == "c" else "#include <cstdio>"
+    test_has_main = bool(_MAIN_DEF_RE.search(test_code))
+    code_has_main = bool(_MAIN_DEF_RE.search(code))
+
+    if test_has_main:
+        has_args = bool(_MAIN_WITH_ARGS_RE.search(test_code))
+        if has_args:
+            driver = (
+                f"int main(int argc, char **argv) {{\n"
+                f"    int __verify_rc = __verify_test_main(argc, argv);\n"
+                f"    if (__verify_rc != 0) return __verify_rc;\n"
+                f'    puts("{sentinel}");\n'
+                f"    fflush(stdout);\n"
+                f"    return 0;\n"
+                f"}}\n"
+            )
+        else:
+            driver = (
+                f"int main(void) {{\n"
+                f"    int __verify_rc = __verify_test_main();\n"
+                f"    if (__verify_rc != 0) return __verify_rc;\n"
+                f'    puts("{sentinel}");\n'
+                f"    fflush(stdout);\n"
+                f"    return 0;\n"
+                f"}}\n"
+            )
+        return (
+            f"{stdio_header}\n"
+            f"{code}\n\n"
+            f"#define main __verify_test_main\n"
+            f"{test_code}\n"
+            f"#undef main\n\n"
+            f"{driver}"
+        )
+
+    if code_has_main:
+        has_args = bool(_MAIN_WITH_ARGS_RE.search(code))
+        if has_args:
+            driver = (
+                f"int main(int argc, char **argv) {{\n"
+                f"    int __verify_rc = __verify_user_main(argc, argv);\n"
+                f"    if (__verify_rc != 0) return __verify_rc;\n"
+                f"    {test_code}\n"
+                f'    puts("{sentinel}");\n'
+                f"    fflush(stdout);\n"
+                f"    return 0;\n"
+                f"}}\n"
+            )
+        else:
+            driver = (
+                f"int main(void) {{\n"
+                f"    int __verify_rc = __verify_user_main();\n"
+                f"    if (__verify_rc != 0) return __verify_rc;\n"
+                f"    {test_code}\n"
+                f'    puts("{sentinel}");\n'
+                f"    fflush(stdout);\n"
+                f"    return 0;\n"
+                f"}}\n"
+            )
+        return (
+            f"{stdio_header}\n"
+            f"#define main __verify_user_main\n"
+            f"{code}\n"
+            f"#undef main\n\n"
+            f"{driver}"
+        )
+
+    return (
+        f"{stdio_header}\n"
+        f"{code}\n\n"
+        f"int main(void) {{\n"
+        f"    {test_code}\n"
+        f'    puts("{sentinel}");\n'
+        f"    fflush(stdout);\n"
+        f"    return 0;\n"
+        f"}}\n"
     )
 
 
@@ -328,11 +703,14 @@ def _verify_compiled_c_family(
     filename: str,
     compile_flags: list[str],
     code: str,
+    test_code: str,
     expected_stdout: str | None,
     timeout: float,
 ) -> VerificationResult:
     start = time.monotonic()
     blocked = check_dangerous_code(code, domain)
+    if blocked is None and test_code.strip():
+        blocked = check_dangerous_code(test_code, domain)
     if blocked is not None:
         return VerificationResult(
             passed=False,
@@ -341,6 +719,17 @@ def _verify_compiled_c_family(
             stdout="",
             stderr="",
             error=blocked,
+            elapsed_s=time.monotonic() - start,
+        )
+
+    if not test_code or not test_code.strip():
+        return VerificationResult(
+            passed=False,
+            domain=domain,
+            compiled=False,
+            stdout="",
+            stderr="",
+            error=f"Non-empty test_code is required for {domain} verification",
             elapsed_s=time.monotonic() - start,
         )
 
@@ -356,10 +745,14 @@ def _verify_compiled_c_family(
             elapsed_s=time.monotonic() - start,
         )
 
+    sentinel = _make_sentinel()
+    full_source = _wrap_c_family_source(domain, code, test_code, sentinel)
+    compile_timeout = max(timeout, COMPILE_TIMEOUT_S)
+
     with tempfile.TemporaryDirectory() as tmpdir:
         src_path = Path(tmpdir) / filename
         exe_path = Path(tmpdir) / ("prog.exe" if os.name == "nt" else "prog")
-        src_path.write_text(code, encoding="utf-8")
+        src_path.write_text(full_source, encoding="utf-8")
         env = _build_safe_env(tmpdir)
 
         compile_cmd = [compiler, *compile_flags, str(src_path)]
@@ -371,7 +764,7 @@ def _verify_compiled_c_family(
             compile_cmd,
             cwd=tmpdir,
             env=env,
-            timeout=timeout,
+            timeout=compile_timeout,
         )
         if err is not None or rc != 0:
             return VerificationResult(
@@ -402,6 +795,16 @@ def _verify_compiled_c_family(
             error=err,
             elapsed_s=elapsed,
         )
+    if _SANITIZER_OUTPUT_RE.search(r_err) or _SANITIZER_OUTPUT_RE.search(r_out):
+        return VerificationResult(
+            passed=False,
+            domain=domain,
+            compiled=True,
+            stdout=r_out,
+            stderr=r_err,
+            error="Sanitizer error detected",
+            elapsed_s=elapsed,
+        )
     if rc != 0:
         return VerificationResult(
             passed=False,
@@ -412,21 +815,32 @@ def _verify_compiled_c_family(
             error=f"Exited with non-zero status {rc}",
             elapsed_s=elapsed,
         )
-    if not _stdout_matches(r_out, expected_stdout):
+    sentinel_ok, clean_stdout = _extract_and_strip_sentinel(r_out, sentinel)
+    if not sentinel_ok:
         return VerificationResult(
             passed=False,
             domain=domain,
             compiled=True,
             stdout=r_out,
             stderr=r_err,
-            error=f"Stdout mismatch: expected {expected_stdout!r}, got {r_out.strip()!r}",
+            error="Verification sentinel missing from stdout (possible early exit)",
+            elapsed_s=elapsed,
+        )
+    if not _stdout_matches(clean_stdout, expected_stdout):
+        return VerificationResult(
+            passed=False,
+            domain=domain,
+            compiled=True,
+            stdout=clean_stdout,
+            stderr=r_err,
+            error=f"Stdout mismatch: expected {expected_stdout!r}, got {clean_stdout.strip()!r}",
             elapsed_s=elapsed,
         )
     return VerificationResult(
         passed=True,
         domain=domain,
         compiled=True,
-        stdout=r_out,
+        stdout=clean_stdout,
         stderr=r_err,
         error=None,
         elapsed_s=elapsed,
@@ -435,16 +849,27 @@ def _verify_compiled_c_family(
 
 def verify_c(
     code: str,
+    test_code: str = "",
     expected_stdout: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_S,
 ) -> VerificationResult:
-    """Compile C11 code strictly with gcc and execute it in a temp directory."""
+    """Compile C11 code strictly with gcc + ASan/UBSan and execute it."""
     return _verify_compiled_c_family(
         domain="c",
         compiler_name="gcc",
         filename="prog.c",
-        compile_flags=["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2"],
+        compile_flags=[
+            "-std=c11",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+        ],
         code=code,
+        test_code=test_code,
         expected_stdout=expected_stdout,
         timeout=timeout,
     )
@@ -452,16 +877,27 @@ def verify_c(
 
 def verify_cpp(
     code: str,
+    test_code: str = "",
     expected_stdout: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_S,
 ) -> VerificationResult:
-    """Compile C++17 code strictly with g++ and execute it in a temp directory."""
+    """Compile C++17 code strictly with g++ + ASan/UBSan and execute it."""
     return _verify_compiled_c_family(
         domain="cpp",
         compiler_name="g++",
         filename="prog.cpp",
-        compile_flags=["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2"],
+        compile_flags=[
+            "-std=c++17",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+        ],
         code=code,
+        test_code=test_code,
         expected_stdout=expected_stdout,
         timeout=timeout,
     )
@@ -469,12 +905,15 @@ def verify_cpp(
 
 def verify_js(
     code: str,
+    test_code: str = "",
     expected_stdout: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_S,
 ) -> VerificationResult:
-    """Syntax-check JavaScript with ``node --check`` and execute with ``node``."""
+    """Syntax-check JavaScript with ``node --check`` and execute with required tests."""
     start = time.monotonic()
     blocked = check_dangerous_code(code, "js")
+    if blocked is None and test_code.strip():
+        blocked = check_dangerous_code(test_code, "js")
     if blocked is not None:
         return VerificationResult(
             passed=False,
@@ -483,6 +922,17 @@ def verify_js(
             stdout="",
             stderr="",
             error=blocked,
+            elapsed_s=time.monotonic() - start,
+        )
+
+    if not test_code or not test_code.strip():
+        return VerificationResult(
+            passed=False,
+            domain="js",
+            compiled=False,
+            stdout="",
+            stderr="",
+            error="Non-empty test_code is required for javascript verification",
             elapsed_s=time.monotonic() - start,
         )
 
@@ -498,9 +948,16 @@ def verify_js(
             elapsed_s=time.monotonic() - start,
         )
 
+    sentinel = _make_sentinel()
+    full_code = (
+        f"{code}\n\n"
+        f"{test_code}\n\n"
+        f'process.stdout.write("\\n" + {json.dumps(sentinel)} + "\\n");\n'
+    )
+
     with tempfile.TemporaryDirectory() as tmpdir:
         src_path = Path(tmpdir) / "prog.js"
-        src_path.write_text(code, encoding="utf-8")
+        src_path.write_text(full_code, encoding="utf-8")
         env = _build_safe_env(tmpdir)
 
         rc, c_out, c_err, err, _timed_out = _run_subprocess(
@@ -548,21 +1005,32 @@ def verify_js(
             error=f"Exited with non-zero status {rc}",
             elapsed_s=elapsed,
         )
-    if not _stdout_matches(r_out, expected_stdout):
+    sentinel_ok, clean_stdout = _extract_and_strip_sentinel(r_out, sentinel)
+    if not sentinel_ok:
         return VerificationResult(
             passed=False,
             domain="js",
             compiled=True,
             stdout=r_out,
             stderr=r_err,
-            error=f"Stdout mismatch: expected {expected_stdout!r}, got {r_out.strip()!r}",
+            error="Verification sentinel missing from stdout (possible early exit)",
+            elapsed_s=elapsed,
+        )
+    if not _stdout_matches(clean_stdout, expected_stdout):
+        return VerificationResult(
+            passed=False,
+            domain="js",
+            compiled=True,
+            stdout=clean_stdout,
+            stderr=r_err,
+            error=f"Stdout mismatch: expected {expected_stdout!r}, got {clean_stdout.strip()!r}",
             elapsed_s=elapsed,
         )
     return VerificationResult(
         passed=True,
         domain="js",
         compiled=True,
-        stdout=r_out,
+        stdout=clean_stdout,
         stderr=r_err,
         error=None,
         elapsed_s=elapsed,
@@ -716,8 +1184,13 @@ def _eval_numeric_ast(expr: str) -> Fraction | float | None:
         return None
 
 
-def verify_math(pred: str, ref: str, tol: float = 1e-6) -> VerificationResult:
-    """Compare predicted and reference math expressions via SymPy or numeric fallback."""
+def verify_math(
+    pred: str,
+    ref: str,
+    tol: float = 1e-6,
+    timeout: float = DEFAULT_TIMEOUT_S,
+) -> VerificationResult:
+    """Compare math expressions using isolated SymPy subprocess or numeric fallback."""
     start = time.monotonic()
 
     pred_extracted = extract_boxed_answer(pred)
@@ -736,7 +1209,22 @@ def verify_math(pred: str, ref: str, tol: float = 1e-6) -> VerificationResult:
             elapsed_s=time.monotonic() - start,
         )
 
-    if re.sub(r"\s+", "", pred_norm) == re.sub(r"\s+", "", ref_norm):
+    for label, expr in (("pred", pred_norm), ("ref", ref_norm)):
+        safety_err = _check_math_safety(expr)
+        if safety_err is not None:
+            return VerificationResult(
+                passed=False,
+                domain="math",
+                compiled=False,
+                stdout=pred_norm,
+                stderr="",
+                error=f"{safety_err} ({label})",
+                elapsed_s=time.monotonic() - start,
+            )
+
+    # Collapse interior whitespace runs to single spaces rather than stripping all
+    # whitespace so distinct tokens like "1 2" never match "12".
+    if " ".join(pred_norm.split()) == " ".join(ref_norm.split()):
         return VerificationResult(
             passed=True,
             domain="math",
@@ -747,61 +1235,74 @@ def verify_math(pred: str, ref: str, tol: float = 1e-6) -> VerificationResult:
             elapsed_s=time.monotonic() - start,
         )
 
-    # Try SymPy first when installed.
-    sympy_available = False
-    try:
-        import sympy
-        from sympy.parsing.sympy_parser import (
-            convert_xor,
-            implicit_multiplication_application,
-            parse_expr,
-            standard_transformations,
-        )
+    sympy_available = True
+    payload = json.dumps({"pred_norm": pred_norm, "ref_norm": ref_norm, "tol": tol})
+    with tempfile.TemporaryDirectory() as tmpdir:
+        env = _build_safe_env(tmpdir)
+        preexec_fn = _make_preexec_fn(timeout)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", _SYMPY_SUBPROCESS_SCRIPT],
+                input=payload.encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=tmpdir,
+                env=env,
+                timeout=timeout,
+                preexec_fn=preexec_fn,
+                check=False,
+            )
+            sub_out = _truncate_output(proc.stdout)
+            sub_err = _truncate_output(proc.stderr)
+        except subprocess.TimeoutExpired:
+            return VerificationResult(
+                passed=False,
+                domain="math",
+                compiled=False,
+                stdout=pred_norm,
+                stderr="",
+                error=f"Math verification timed out after {timeout:.2f}s",
+                elapsed_s=time.monotonic() - start,
+            )
 
-        sympy_available = True
-        transforms = standard_transformations + (
-            implicit_multiplication_application,
-            convert_xor,
-        )
-        p_expr = parse_expr(pred_norm, transformations=transforms)
-        r_expr = parse_expr(ref_norm, transformations=transforms)
-        diff = sympy.simplify(p_expr - r_expr)
-        if diff == 0 or diff.equals(0) is True:
+    if proc.returncode == 0 and sub_out.strip():
+        try:
+            result_data = json.loads(sub_out.strip().splitlines()[-1])
+        except json.JSONDecodeError:
+            result_data = {}
+        status = result_data.get("status")
+        if status == "unsafe":
+            return VerificationResult(
+                passed=False,
+                domain="math",
+                compiled=False,
+                stdout=pred_norm,
+                stderr=sub_err,
+                error=str(result_data.get("error", "Unsafe math expression rejected")),
+                elapsed_s=time.monotonic() - start,
+            )
+        if status == "match":
             return VerificationResult(
                 passed=True,
                 domain="math",
                 compiled=True,
                 stdout=pred_norm,
-                stderr="",
+                stderr=sub_err,
                 error=None,
                 elapsed_s=time.monotonic() - start,
             )
-        if getattr(diff, "is_number", False):
-            val = complex(diff.evalf())
-            if math.isfinite(val.real) and math.isfinite(val.imag) and abs(val) <= tol:
-                return VerificationResult(
-                    passed=True,
-                    domain="math",
-                    compiled=True,
-                    stdout=pred_norm,
-                    stderr="",
-                    error=None,
-                    elapsed_s=time.monotonic() - start,
-                )
-        return VerificationResult(
-            passed=False,
-            domain="math",
-            compiled=True,
-            stdout=pred_norm,
-            stderr="",
-            error=f"Math mismatch: {pred_norm!r} != {ref_norm!r}",
-            elapsed_s=time.monotonic() - start,
-        )
-    except ImportError:
-        pass
-    except Exception:
-        # Fall through to exact Fraction/float fallback.
-        pass
+        if status == "mismatch":
+            return VerificationResult(
+                passed=False,
+                domain="math",
+                compiled=True,
+                stdout=pred_norm,
+                stderr=sub_err,
+                error=f"Math mismatch: {pred_norm!r} != {ref_norm!r}",
+                elapsed_s=time.monotonic() - start,
+            )
+        if status == "no_sympy":
+            sympy_available = False
 
     p_num = _eval_numeric_ast(pred_norm)
     r_num = _eval_numeric_ast(ref_norm)
