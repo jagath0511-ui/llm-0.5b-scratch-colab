@@ -1,0 +1,223 @@
+# Stage 3: Curated High-Density STEM & Code Data Mixture Configuration
+# Follows PLAN.md Section 7 — $0 Budget (100% open/free datasets)
+
+version: 1
+strict_stem_only: true
+
+# Exact target domain mixture (must sum to 1.0)
+target_mixture:
+  python: 0.25
+  c_cpp: 0.22
+  javascript: 0.13
+  math: 0.25
+  science: 0.15
+  fluff: 0.0
+
+# Allowed source file extensions for code domains
+allowed_extensions:
+  - .py
+  - .c
+  - .h
+  - .cpp
+  - .hpp
+  - .cc
+  - .js
+  - .mjs
+
+# Fixed special tokens (matching PLAN.md Section 5 tokenizer spec)
+special_tokens:
+  pad: { token: "<|pad|>", id: 0 }
+  bos: { token: "<|bos|>", id: 1 }
+  eos: { token: "<|eos|>", id: 2 }
+  unk: { token: "<|unk|>", id: 3 }
+  lang_py: { token: "<|lang_py|>", id: 14 }
+  lang_c: { token: "<|lang_c|>", id: 15 }
+  lang_cpp: { token: "<|lang_cpp|>", id: 16 }
+  lang_js: { token: "<|lang_js|>", id: 17 }
+  lang_math: { token: "<|lang_math|>", id: 18 }
+  lang_sci: { token: "<|lang_sci|>", id: 19 }
+
+# Filtering, deduplication, and shard packing thresholds
+filters:
+  min_chars: 100
+  max_chars: 100000
+  max_line_length: 200
+  avg_line_length: 100
+  min_alnum_ratio: 0.25
+  min_stem_hits: 2
+  min_stem_density: 0.01
+  minhash_ngram: 5
+  minhash_num_perm: 128
+  minhash_threshold: 0.85
+  dedup_window_size: 10000
+  shard_tokens: 50000000
+  val_tokens_target: 2000000
+  audit_kept_samples: 50
+  audit_rejected_samples: 50
+
+# Candidate open Hugging Face datasets per domain in fallback order.
+# Live accessibility/gating MUST be probed via check_dataset_access() before streaming.
+datasets:
+  python:
+    - name: HuggingFaceTB/smollm-corpus
+      config: python-edu
+      split: train
+      text_field: text
+      streaming: true
+      gated: false
+      license_note: "Open educational Python corpus; verify card live"
+    - name: codeparrot/github-code-clean
+      config: Python-all
+      split: train
+      text_field: code
+      streaming: true
+      gated: false
+      license_note: "Filtered open-source GitHub Python subset"
+    - name: iamtarun/python_code_instructions_18k_alpaca
+      config: null
+      split: train
+      text_field: output
+      streaming: true
+      gated: false
+      license_note: "Open Python instructions fallback"
+
+  c_cpp:
+    - name: bigcode/the-stack-v2
+      config: C
+      split: train
+      text_field: content
+      streaming: true
+      gated: true
+      license_note: "Free gated HF license acceptance required; check live"
+    - name: bigcode/starcoderdata
+      config: c
+      split: train
+      text_field: content
+      streaming: true
+      gated: true
+      license_note: "Free gated HF license acceptance required; C subset"
+    - name: bigcode/starcoderdata
+      config: cpp
+      split: train
+      text_field: content
+      streaming: true
+      gated: true
+      license_note: "Free gated HF license acceptance required; C++ subset"
+    - name: codeparrot/github-code-clean
+      config: C-all
+      split: train
+      text_field: code
+      streaming: true
+      gated: false
+      license_note: "Open fallback for C sources"
+    - name: codeparrot/github-code-clean
+      config: C++-all
+      split: train
+      text_field: code
+      streaming: true
+      gated: false
+      license_note: "Open fallback for C++ sources"
+
+  javascript:
+    - name: bigcode/starcoderdata
+      config: javascript
+      split: train
+      text_field: content
+      streaming: true
+      gated: true
+      license_note: "Free gated HF license acceptance required; JS subset"
+    - name: codeparrot/github-code-clean
+      config: JavaScript-all
+      split: train
+      text_field: code
+      streaming: true
+      gated: false
+      license_note: "Open fallback for JavaScript sources"
+
+  math:
+    - name: open-web-math/open-web-math
+      config: null
+      split: train
+      text_field: text
+      streaming: true
+      gated: false
+      license_note: "Filtered open web mathematics corpus"
+    - name: AI-MO/NuminaMath-CoT
+      config: null
+      split: train
+      text_field: solution
+      streaming: true
+      gated: false
+      license_note: "Chain-of-thought math derivations"
+    - name: microsoft/orca-math-word-problems-200k
+      config: null
+      split: train
+      text_field: answer
+      streaming: true
+      gated: false
+      license_note: "Worked math word problem solutions"
+    - name: meta-math/MetaMathQA
+      config: null
+      split: train
+      text_field: response
+      streaming: true
+      gated: false
+      license_note: "Augmented math reasoning fallback"
+
+  science:
+    - name: HuggingFaceTB/finemath
+      config: finemath-4plus
+      split: train
+      text_field: text
+      streaming: true
+      gated: false
+      license_note: "High-density math/science web subset"
+    - name: camel-ai/physics
+      config: null
+      split: train
+      text_field: message_2
+      streaming: true
+      gated: false
+      license_note: "Physics derivations and explanations"
+    - name: camel-ai/chemistry
+      config: null
+      split: train
+      text_field: message_2
+      streaming: true
+      gated: false
+      license_note: "Chemistry explanations and stoichiometry"
+    - name: camel-ai/biology
+      config: null
+      split: train
+      text_field: message_2
+      streaming: true
+      gated: false
+      license_note: "Biology concepts and mechanisms"
+    - name: open-web-math/open-web-math
+      config: null
+      split: train
+      text_field: text
+      streaming: true
+      gated: false
+      license_note: "Science/CS theory slice fallback"
+
+# Positive STEM notation and terminology signals for math/science density gate
+stem_positive_signals:
+  - "$"
+  - '\frac'
+  - "="
+  - "∑"
+  - "∫"
+  - theorem
+  - proof
+  - derivation
+  - equation
+  - algorithm
+  - complexity
+  - molecule
+  - velocity
+  - force
+  - probability
+  - matrix
+  - derivative
+  - "O("
