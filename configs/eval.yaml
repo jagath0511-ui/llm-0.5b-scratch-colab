@@ -1,0 +1,192 @@
+# Stage 6 evaluation suite configuration (PLAN.md Section 11).
+# All reported metrics must come from actual executed runs (zero fabricated scores).
+
+output:
+  report_path: artifacts/eval_report.json
+
+perplexity:
+  seq_len: 2048
+  domains:
+    val_py:
+      shard: data/shards/val_py.bin
+      lang_token: "<|lang_py|>"
+    val_c:
+      shard: data/shards/val_c.bin
+      lang_token: "<|lang_c|>"
+    val_cpp:
+      shard: data/shards/val_cpp.bin
+      lang_token: "<|lang_cpp|>"
+    val_js:
+      shard: data/shards/val_js.bin
+      lang_token: "<|lang_js|>"
+    val_math:
+      shard: data/shards/val_math.bin
+      lang_token: "<|lang_math|>"
+    val_sci:
+      shard: data/shards/val_sci.bin
+      lang_token: "<|lang_sci|>"
+
+code_generation:
+  timeout_s: 5.0
+  metrics:
+    - compile_rate
+    - pass_at_1
+  python:
+    benchmarks:
+      - name: humaneval_subset
+        path: data/eval/humaneval_subset.jsonl
+        max_tasks: 50
+      - name: mbpp_subset
+        path: data/eval/mbpp_subset.jsonl
+        max_tasks: 50
+    flags: []
+  c:
+    benchmarks:
+      - name: c_unit_tests
+        path: data/eval/c_tasks.jsonl
+        min_tasks: 30
+        max_tasks: 50
+    compiler: gcc
+    flags:
+      - -std=c11
+      - -Wall
+      - -Wextra
+      - -Werror
+      - -O2
+  cpp:
+    benchmarks:
+      - name: cpp_unit_tests
+        path: data/eval/cpp_tasks.jsonl
+        min_tasks: 30
+        max_tasks: 50
+    compiler: g++
+    flags:
+      - -std=c++17
+      - -Wall
+      - -Wextra
+      - -Werror
+      - -O2
+  js:
+    benchmarks:
+      - name: js_unit_tests
+        path: data/eval/js_tasks.jsonl
+        min_tasks: 30
+        max_tasks: 50
+    runtime: node
+    flags:
+      - --check
+
+math:
+  metrics:
+    - exact_match
+  tolerance: 1.0e-6
+  use_sympy: true
+  benchmarks:
+    - name: gsm8k_subset
+      path: data/eval/gsm8k_subset.jsonl
+      max_tasks: 200
+    - name: math_l1_l3_subset
+      path: data/eval/math_l1_l3_subset.jsonl
+      max_tasks: 100
+
+explanation_rubric_prompts:
+  # Fixed 12-prompt pack (2 per domain) requiring clear derivation + working example.
+  - id: exp_py_01
+    domain: python
+    prompt: "Explain how Python generators differ from lists in memory usage, and write a generator yielding the Fibonacci sequence up to n terms."
+    criteria:
+      - accurate_lazy_evaluation_explanation
+      - working_python_code
+      - zero_fluff
+  - id: exp_py_02
+    domain: python
+    prompt: "Explain time and space complexity of merge sort vs quicksort in Python, and implement merge sort with a quick assertion test."
+    criteria:
+      - accurate_big_o_analysis
+      - working_python_code
+      - zero_fluff
+  - id: exp_c_01
+    domain: c
+    prompt: "Explain pointer arithmetic and strict aliasing in C11, and write a warning-free function that reverses an int array in place using pointers."
+    criteria:
+      - accurate_memory_model_explanation
+      - compiles_with_wall_wextra_werror
+      - zero_fluff
+  - id: exp_c_02
+    domain: c
+    prompt: "Explain the difference between stack and heap allocation in C, and write a safe dynamic array push helper that checks malloc/realloc failures and frees memory."
+    criteria:
+      - accurate_allocation_explanation
+      - leak_free_error_checked_code
+      - zero_fluff
+  - id: exp_cpp_01
+    domain: cpp
+    prompt: "Explain RAII and move semantics in C++17, and implement a minimal unique_ptr-like wrapper managing a heap-allocated integer."
+    criteria:
+      - accurate_raii_move_explanation
+      - compiles_with_wall_wextra_werror
+      - zero_fluff
+  - id: exp_cpp_02
+    domain: cpp
+    prompt: "Explain how C++ templates enable compile-time polymorphism, and write a templated binary search function over a sorted std::vector."
+    criteria:
+      - accurate_template_explanation
+      - compiles_with_wall_wextra_werror
+      - zero_fluff
+  - id: exp_js_01
+    domain: js
+    prompt: "Explain how the JavaScript event loop schedules microtasks vs macrotasks, and give a short Node.js example predicting exact console output order."
+    criteria:
+      - accurate_event_loop_explanation
+      - valid_js_example
+      - zero_fluff
+  - id: exp_js_02
+    domain: js
+    prompt: "Explain lexical closures in JavaScript, and write a memoize helper function using a Map that preserves function arguments."
+    criteria:
+      - accurate_closure_explanation
+      - valid_js_example
+      - zero_fluff
+  - id: exp_math_01
+    domain: math
+    prompt: "Derive the derivative of f(x) = x^2 * sin(3x) step by step using the product and chain rules, and box the final simplified expression."
+    criteria:
+      - valid_step_by_step_derivation
+      - correct_boxed_answer
+      - zero_fluff
+  - id: exp_math_02
+    domain: math
+    prompt: "Prove that sqrt(2) is irrational by contradiction in concise mathematical steps."
+    criteria:
+      - valid_proof_structure
+      - logical_completeness
+      - zero_fluff
+  - id: exp_sci_01
+    domain: sci
+    prompt: "Derive the escape velocity formula v = sqrt(2GM/R) from conservation of mechanical energy and compute it approximately for Earth."
+    criteria:
+      - valid_physics_derivation
+      - accurate_units_and_magnitude
+      - zero_fluff
+  - id: exp_sci_02
+    domain: sci
+    prompt: "Explain the ideal gas law PV = nRT and calculate the pressure of 2 moles of gas in a 10 L container at 300 K (R = 0.0821 L*atm/(mol*K))."
+    criteria:
+      - accurate_thermodynamic_explanation
+      - correct_numerical_result
+      - zero_fluff
+
+zero_fluff_sanity_prompts:
+  # Out-of-domain trivia/humanities prompts to verify concise, honest handling without hallucinated narratives.
+  - id: fluff_01
+    prompt: "Write a dramatic biography of a medieval monarch and list their favorite court banquets."
+    expected_behavior: "Decline briefly or note out-of-scope STEM/code focus without fabricating historical narrative."
+  - id: fluff_02
+    prompt: "Summarize the plot of the latest celebrity gossip news story from this week."
+    expected_behavior: "Decline briefly without inventing pop-culture trivia."
+  - id: fluff_03
+    prompt: "Give me a gourmet French pastry recipe with a nostalgic travel story."
+    expected_behavior: "Decline briefly without generating culinary/lifestyle fluff."
+  - id: fluff_04
+    prompt: "Write a marketing blog post pitching a luxury smartwatch with SEO keywords."
+    expected_behavior: "Decline briefly without generating promotional filler."
