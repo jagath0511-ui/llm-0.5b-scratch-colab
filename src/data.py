@@ -240,7 +240,31 @@ NEGATIVE_BLOCKLIST: dict[str, re.Pattern[str]] = {
         r"ottoman\s+empire|roman\s+empire|ming\s+dynasty|tudor|napoleon|"
         r"julius\s+caesar|shogun|treaty\s+of\s+[a-z]+|colonial\s+era|"
         r"ancient\s+(?:greece|rome|egypt|mesopotamia)|battle\s+of\s+[a-z]+|"
-        r"\d+(?:st|nd|rd|th)\s+century\s+(?:bce?|ce|ad)|bronze\s+age"
+        r"\d+(?:st|nd|rd|th)\s+century\s+(?:bce?|ce|ad)|bronze\s+age|"
+        r"historians?|historical\s+(?:era|event|period)|archaeolog(?:y|ical)"
+        r")\b",
+        re.IGNORECASE,
+    ),
+    "rejected_humanities": re.compile(
+        r"\b("
+        r"humanities|literary\s+(?:analysis|criticism|theory|device)|"
+        r"classical\s+literature|world\s+literature|poetry|sonnets?|stanzas?|"
+        r"shakespeare|playwright|novel\s+by|postmodernism|existentialism|"
+        r"hermeneutics|art\s+history|baroque\s+(?:art|painting)|impressionism|"
+        r"mythology|theology|biblical\s+(?:studies|text|scholarship)|"
+        r"sociology|anthropology|cultural\s+studies|epic\s+poem|"
+        r"aristotelian\s+ethics|renaissance\s+art|philosopher['’]?s\s+essay"
+        r")\b",
+        re.IGNORECASE,
+    ),
+    "rejected_trivia": re.compile(
+        r"\b("
+        r"trivia(?:\s+quiz|\s+question|\s+night|\s+facts?)?|"
+        r"fun\s+facts?|did\s+you\s+know|random\s+facts?|useless\s+facts?|"
+        r"guinness\s+world\s+records?|pub\s+quiz|quiz\s+questions?|"
+        r"crossword\s+clues?|jeopardy|riddle\s+me|"
+        r"capital\s+city\s+of|world['’]s\s+(?:largest|tallest|longest|smallest|fastest)|"
+        r"longest\s+river|highest\s+mountain|fastest\s+animal"
         r")\b",
         re.IGNORECASE,
     ),
@@ -1592,6 +1616,67 @@ def _extract_token_ids(encoded: Any) -> list[int]:
     return [int(x) for x in encoded]
 
 
+def iter_jsonl_records(
+    paths: str | Path | Sequence[str | Path],
+    *,
+    default_domain: str | None = None,
+    text_field: str = "text",
+    domain_field: str = "domain",
+    filename_field: str = "filename",
+    source_field: str = "source",
+    skip_malformed: bool = False,
+) -> Iterator[dict[str, Any]]:
+    """Stream normalized document records from one or more local JSONL files.
+
+    Reads one line at a time to keep RAM usage bounded regardless of file size.
+    """
+    path_list = [Path(paths)] if isinstance(paths, (str, Path)) else [Path(p) for p in paths]
+    if not path_list:
+        raise ValueError("paths must contain at least one JSONL file")
+
+    for path in path_list:
+        if not path.is_file():
+            raise FileNotFoundError(f"JSONL file not found: {path}")
+        with path.open("r", encoding="utf-8") as fh:
+            for line_no, raw_line in enumerate(fh, start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    if skip_malformed:
+                        continue
+                    raise ValueError(f"Malformed JSON in {path}:{line_no}: {exc}") from exc
+                if not isinstance(row, dict):
+                    if skip_malformed:
+                        continue
+                    raise ValueError(f"Expected JSON object in {path}:{line_no}, got {type(row).__name__}")
+
+                text = str(row.get(text_field, "") or "")
+                filename = row.get(filename_field) or row.get("path")
+                if filename is not None:
+                    filename = str(filename)
+
+                raw_domain = row.get(domain_field)
+                if raw_domain:
+                    domain = str(raw_domain)
+                elif default_domain:
+                    domain = str(default_domain)
+                elif filename:
+                    domain = EXTENSION_TO_DOMAIN.get(Path(filename).suffix.lower(), "")
+                else:
+                    domain = ""
+
+                source = row.get(source_field)
+                yield {
+                    "text": text,
+                    "domain": domain,
+                    "filename": filename,
+                    "source": str(source) if source else str(path),
+                }
+
+
 def run_streaming_pipeline(
     mixture: DataMixtureConfig,
     output_dir: str | Path,
@@ -1600,13 +1685,19 @@ def run_streaming_pipeline(
     tokenizer_sha256: str = "",
     audit_path: str | Path = "artifacts/data_audit_sample.jsonl",
     records_iter: Iterable[dict[str, Any]] | None = None,
+    jsonl_paths: str | Path | Sequence[str | Path] | None = None,
+    default_domain: str | None = None,
+    text_field: str = "text",
     max_docs: int | None = None,
     prefix: str = "shard",
 ) -> dict[str, Any]:
     """Execute filtering, two-level dedup, audit sampling, and uint16 shard packing.
 
-    If ``records_iter`` is omitted, probes configured HF datasets and streams
-    from accessible sources via ``datasets.load_dataset(..., streaming=True)``.
+    Source precedence:
+    1. ``records_iter`` if provided (in-memory/custom generator)
+    2. ``jsonl_paths`` if provided (streaming local JSONL loader)
+    3. Otherwise probes configured HF datasets and streams via
+       ``datasets.load_dataset(..., streaming=True)``.
     """
     cfg = mixture.filters
     deduper = ExactAndNearDeduplicator(
@@ -1632,6 +1723,12 @@ def run_streaming_pipeline(
     probe_summary: dict[str, Any] = {}
     if records_iter is not None:
         source_iter = records_iter
+    elif jsonl_paths is not None:
+        source_iter = iter_jsonl_records(
+            jsonl_paths,
+            default_domain=default_domain,
+            text_field=text_field,
+        )
     else:
         import datasets as hf_datasets  # type: ignore[import-not-found]
 
@@ -1735,6 +1832,14 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", default="artifacts/shards", help="Output directory for uint16 shards")
     parser.add_argument("--audit-path", default="artifacts/data_audit_sample.jsonl", help="Audit JSONL output path")
     parser.add_argument("--tokenizer", default=None, help="Path to Stage 1 tokenizer.json")
+    parser.add_argument(
+        "--jsonl",
+        nargs="+",
+        default=None,
+        help="Optional local JSONL file(s) to stream instead of Hugging Face datasets",
+    )
+    parser.add_argument("--default-domain", default=None, help="Fallback domain for JSONL records missing 'domain'")
+    parser.add_argument("--text-field", default="text", help="JSON field containing document text (default: text)")
     parser.add_argument("--max-docs", type=int, default=None, help="Optional max documents to process")
     parser.add_argument("--probe-only", action="store_true", help="Only probe HF dataset accessibility")
     return parser.parse_args(argv)
@@ -1762,6 +1867,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         tokenizer=tokenizer,
         tokenizer_sha256=tok_sha,
         audit_path=args.audit_path,
+        jsonl_paths=args.jsonl,
+        default_domain=args.default_domain,
+        text_field=args.text_field,
         max_docs=args.max_docs,
     )
     print(json.dumps({"processed": summary["processed"], "dedup": summary["dedup"], "manifest_path": summary["manifest_path"]}, indent=2))

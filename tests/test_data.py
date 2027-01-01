@@ -22,6 +22,7 @@ from src.data import (  # noqa: E402
     SPECIAL_TOKEN_IDS,
     check_dataset_access,
     filter_document,
+    iter_jsonl_records,
     load_data_mixture,
     make_shingles,
     run_streaming_pipeline,
@@ -115,6 +116,18 @@ HISTORY_TEXT = (
     "The Ottoman Empire expanded rapidly during the 15th century, and the sultan's "
     "dynasty reshaped regional trade routes after the battle of Constantinople. "
     "Historians study how the medieval empire managed taxation and military campaigns."
+)
+
+HUMANITIES_TEXT = (
+    "In this literary analysis of Shakespeare's sonnets, each stanza uses extended metaphor "
+    "and classical literature allusions to explore mortality. Scholars of the humanities "
+    "compare Baroque painting and postmodernism in twentieth-century cultural studies."
+)
+
+TRIVIA_TEXT = (
+    "Fun fact and trivia quiz: Did you know that according to Guinness World Records, "
+    "the world's largest desert is Antarctica? For another random fact, what is the "
+    "capital city of Australia? Answer this crossword clue before the next pub quiz!"
 )
 
 POLITICS_TEXT = (
@@ -219,6 +232,8 @@ def test_filter_accepts_clean_stem_and_code(domain: str, filename: str | None, t
             "rejected_unbalanced_delimiters",
         ),
         ("math", None, HISTORY_TEXT, "rejected_history"),
+        ("science", None, HUMANITIES_TEXT, "rejected_humanities"),
+        ("math", None, TRIVIA_TEXT, "rejected_trivia"),
         ("science", None, POLITICS_TEXT, "rejected_politics"),
         ("science", None, POP_CULTURE_TEXT, "rejected_pop_culture"),
         ("math", None, RECIPE_TEXT, "rejected_recipes"),
@@ -470,3 +485,82 @@ def test_streaming_pipeline_offline_and_probe_helper(tmp_path: Path) -> None:
     probe = check_dataset_access("open-web-math/open-web-math")
     assert isinstance(probe, dict)
     assert {"dataset", "config", "accessible", "gated", "status", "error"}.issubset(probe.keys())
+
+
+def test_iter_jsonl_records_and_local_jsonl_pipeline(tmp_path: Path) -> None:
+    jsonl_path = tmp_path / "local_corpus.jsonl"
+    rows = [
+        {"text": CLEAN_PYTHON, "filename": "fib.py"},
+        {"text": CLEAN_PYTHON, "filename": "fib.py"},  # exact duplicate
+        {"text": CLEAN_C, "domain": "c", "filename": "dot.c"},
+        {"text": CLEAN_CPP, "domain": "cpp", "filename": "bsearch.cpp"},
+        {"text": CLEAN_JS, "domain": "javascript", "filename": "prefix.mjs"},
+        {"text": CLEAN_MATH, "domain": "math"},
+        {"text": CLEAN_SCIENCE, "domain": "science"},
+        {"text": HISTORY_TEXT, "domain": "science"},
+        {"text": HUMANITIES_TEXT, "domain": "math"},
+        {"text": TRIVIA_TEXT, "domain": "science"},
+        {"text": BROKEN_PYTHON, "domain": "python", "filename": "broken.py"},
+    ]
+    jsonl_path.write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n\n",
+        encoding="utf-8",
+    )
+
+    loaded = list(iter_jsonl_records(jsonl_path))
+    assert len(loaded) == len(rows)
+    # Domain inferred from filename extension when omitted
+    assert loaded[0]["domain"] == "python"
+    assert loaded[0]["source"] == str(jsonl_path)
+
+    # Custom text_field & default_domain support
+    alt_path = tmp_path / "alt.jsonl"
+    alt_path.write_text(json.dumps({"content": CLEAN_MATH}) + "\n", encoding="utf-8")
+    alt_loaded = list(iter_jsonl_records(alt_path, default_domain="math", text_field="content"))
+    assert alt_loaded[0]["domain"] == "math"
+    assert alt_loaded[0]["text"] == CLEAN_MATH
+
+    # Malformed JSON raises with line number unless skip_malformed=True
+    bad_path = tmp_path / "bad.jsonl"
+    bad_path.write_text('{"text": "ok"}\n{not valid json\n', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"bad\.jsonl:2"):
+        list(iter_jsonl_records(bad_path))
+    assert len(list(iter_jsonl_records(bad_path, skip_malformed=True))) == 1
+
+    # End-to-end streaming pipeline directly from local JSONL -> uint16 shards
+    mixture = load_data_mixture(REPO_ROOT / "configs" / "data_mixture.yaml")
+    shard_dir = tmp_path / "jsonl_shards"
+    summary = run_streaming_pipeline(
+        mixture=mixture,
+        output_dir=shard_dir,
+        tokenizer=_DummyTokenizer(),
+        tokenizer_sha256="jsonl123",
+        audit_path=tmp_path / "jsonl_audit.jsonl",
+        jsonl_paths=jsonl_path,
+    )
+
+    assert summary["processed"] == 11
+    assert summary["manifest"]["kept_count"] == 6
+    assert summary["manifest"]["rejected_count"] == 5
+    assert summary["manifest"]["rejection_reasons"] == {
+        "rejected_exact_duplicate": 1,
+        "rejected_history": 1,
+        "rejected_humanities": 1,
+        "rejected_python_syntax_error": 1,
+        "rejected_trivia": 1,
+    }
+
+    with ShardDataset(shard_dir, seq_len=8, verify_checksum=True) as ds:
+        assert ds.total_tokens == summary["manifest"]["total_tokens"]
+        recovered = list(ds.iter_documents())
+        assert len(recovered) == 6
+        expected_tags = [
+            SPECIAL_TOKEN_IDS["<|lang_py|>"],
+            SPECIAL_TOKEN_IDS["<|lang_c|>"],
+            SPECIAL_TOKEN_IDS["<|lang_cpp|>"],
+            SPECIAL_TOKEN_IDS["<|lang_js|>"],
+            SPECIAL_TOKEN_IDS["<|lang_math|>"],
+            SPECIAL_TOKEN_IDS["<|lang_sci|>"],
+        ]
+        assert [int(doc[0]) for doc in recovered] == expected_tags
+        assert all(int(doc[-1]) == SPECIAL_TOKEN_IDS["<|eos|>"] for doc in recovered)
