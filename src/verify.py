@@ -426,7 +426,7 @@ def _make_preexec_fn(timeout: float) -> Any:
     except ImportError:
         return None
 
-    cpu_limit = max(1, int(math.ceil(timeout)))
+    cpu_limit = max(2, int(math.ceil(timeout)) + 1)
 
     def _apply_limits() -> None:
         # Intentionally do NOT set RLIMIT_AS: AddressSanitizer reserves large
