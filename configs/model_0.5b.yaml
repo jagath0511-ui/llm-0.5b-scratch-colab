@@ -1,0 +1,15 @@
+vocab_size: 32768
+d_model: 1280
+n_layers: 24
+n_heads: 20
+n_kv_heads: 4
+head_dim: 64
+d_ff: 3840
+max_seq_len: 2048
+rope_theta: 50000.0
+rms_norm_eps: 1.0e-5
+bias: false
+tie_word_embeddings: true
+dropout: 0.0
+use_gradient_checkpointing: false
+chunked_ce_size: 1024
