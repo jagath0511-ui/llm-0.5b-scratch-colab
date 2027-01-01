@@ -1,0 +1,121 @@
+{
+  "schema_version": "1.0",
+  "timestamp_utc": "2027-01-01T08:28:39.828982+00:00",
+  "platform": {
+    "system": "Windows",
+    "release": "11",
+    "machine": "AMD64",
+    "platform": "Windows-11-10.0.26300-SP0"
+  },
+  "python": {
+    "version": "3.14.7",
+    "full_version": "3.14.7 (tags/v3.14.7:823f032, Aug  5 2026, 10:51:32) [MSC v.1944 64 bit (AMD64)]",
+    "executable": "C:\\Users\\gjaga\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+    "implementation": "CPython"
+  },
+  "compute": {
+    "torch_installed": false,
+    "torch_version": null,
+    "cuda_available": false,
+    "cuda_version": null,
+    "gpu_name": null,
+    "total_vram_gib": null,
+    "compute_capability": null,
+    "is_turing_sm75": false,
+    "cuda_is_bf16_supported": null,
+    "use_bf16": false,
+    "precision_policy": "fp16_autocast_with_gradscaler",
+    "sdpa_available": false,
+    "sdpa_info": null,
+    "nvidia_smi": {
+      "available": false,
+      "path": null,
+      "output": null
+    }
+  },
+  "bitsandbytes": {
+    "installed": false,
+    "version": null,
+    "adamw8bit_cuda_step_ok": null,
+    "status": "skipped_not_installed"
+  },
+  "vram_budget": {
+    "num_params": 490272000,
+    "formula": "(P * bits) / 8 * 1.25 / (1024**3)",
+    "safety_factor": 1.25,
+    "t4_usable_vram_gib": 15.0,
+    "t4_peak_budget_gib": 13.5,
+    "components_gib_x1_25": {
+      "fp16_weights": 1.142,
+      "fp32_master_weights": 2.283,
+      "fp32_gradients": 2.283,
+      "adamw8bit_states": 1.142
+    },
+    "static_fp32_adamw8bit_gib": 5.708,
+    "static_fp32_adamw8bit_raw_gib": 4.566,
+    "static_fp32_adamw32_gib": 9.132,
+    "static_fp16_adamw8bit_gib": 3.425,
+    "headroom_below_peak_budget_gib": 7.792,
+    "fits_t4_peak_budget": true
+  },
+  "compilers": {
+    "python3": {
+      "available": true,
+      "path": "C:\\Program Files\\WindowsApps\\PythonSoftwareFoundation.PythonManager_26.5.240.0_x64__3847v3x7pw1km\\python3.EXE",
+      "version": "Python 3.14.7"
+    },
+    "python": {
+      "available": true,
+      "path": "C:\\Program Files\\WindowsApps\\PythonSoftwareFoundation.PythonManager_26.5.240.0_x64__3847v3x7pw1km\\python.EXE",
+      "version": "Python 3.14.7"
+    },
+    "gcc": {
+      "available": false,
+      "path": null,
+      "version": null
+    },
+    "g++": {
+      "available": false,
+      "path": null,
+      "version": null
+    },
+    "node": {
+      "available": true,
+      "path": "C:\\Program Files\\nodejs\\node.EXE",
+      "version": "v24.22.3"
+    }
+  },
+  "disk": {
+    "cwd": {
+      "path": "C:\\Users\\gjaga\\projects\\.mediator-worktrees\\llm-0.5b-scratch-3481f18c4ce7",
+      "total_gib": 326.43,
+      "used_gib": 128.32,
+      "free_gib": 198.11
+    }
+  },
+  "drive_test": {
+    "tested": false,
+    "ok": null,
+    "drive_dir": null,
+    "status": "skipped_no_drive_dir"
+  },
+  "packages": {
+    "torch": null,
+    "bitsandbytes": null,
+    "tokenizers": "0.23.2",
+    "datasets": null,
+    "datasketch": null,
+    "safetensors": null,
+    "huggingface_hub": "1.32.0",
+    "pyyaml": "6.0.3",
+    "tqdm": "4.70.1",
+    "sympy": null,
+    "pytest": "9.1.1",
+    "numpy": "2.5.3"
+  },
+  "colab_t4_probe": {
+    "available": false,
+    "executed": false,
+    "status": "colab-mcp not available in this session; local env_check executed only"
+  }
+}
