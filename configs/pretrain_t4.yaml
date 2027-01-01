@@ -1,0 +1,75 @@
+# Stage 4: T4-Safe Pretraining Configuration (PLAN.md Section 8)
+# Target hardware: Single free Google Colab NVIDIA T4 (16 GB VRAM, Turing sm_75)
+# Hard rule: Turing sm_75 has NO native bf16 Tensor Cores -> fp16 + GradScaler ONLY.
+
+model_config: configs/model_0.5b.yaml
+tokenizer_path: artifacts/tokenizer/tokenizer.json
+data_dir: data/shards
+val_data_dir: data/val_shards
+output_dir: checkpoints/pretrain
+drive_checkpoint_dir: /content/drive/MyDrive/llm-0.5b-scratch/checkpoints
+metrics_path: artifacts/metrics.jsonl
+
+# Precision policy (NEVER enable bf16 on Turing sm_75)
+precision: fp16
+use_fp16: true
+use_bf16: false
+use_grad_scaler: true
+
+# Optimizer: bitsandbytes AdamW8bit on CUDA (CPU fallback: torch.optim.AdamW)
+optimizer: adamw8bit
+beta1: 0.9
+beta2: 0.95
+eps: 1.0e-8
+peak_lr: 6.0e-4
+min_lr: 6.0e-5
+weight_decay: 0.1
+grad_clip: 1.0
+
+# Schedule & batch geometry (2 * 32 * 2048 = 131,072 tokens/step)
+seq_len: 2048
+micro_batch_size: 2
+grad_accum_steps: 32
+warmup_steps: 200
+max_steps: 10000
+
+# T4 VRAM protections (expected peak ~7.0-9.0 GiB; hard gate <= 13.5 GiB)
+use_gradient_checkpointing: true
+chunked_ce_size: 1024
+max_vram_gib: 13.5
+
+# Evaluation, monitoring & auto-recovery
+eval_interval: 250
+max_eval_batches: 10
+spike_factor: 3.0
+spike_window: 20
+scaler_collapse_threshold: 1.0
+scaler_collapse_patience: 5
+
+# Atomic checkpointing & free 15 GB Google Drive quota protection
+checkpoint_interval: 250
+checkpoint_minutes: 20
+max_full_checkpoints: 2
+save_fp16_snapshot: true
+
+# Reproducibility
+seed: 42
+
+# Reference presets (applied by CLI flags or Phase 2 run)
+smoke_100:
+  seq_len: 1024
+  micro_batch_size: 2
+  grad_accum_steps: 8
+  warmup_steps: 10
+  max_steps: 100
+  eval_interval: 50
+  checkpoint_interval: 50
+
+phase_2_cooldown:
+  seq_len: 2048
+  micro_batch_size: 2
+  grad_accum_steps: 32
+  peak_lr: 1.5e-4
+  min_lr: 1.0e-5
+  warmup_steps: 100
+  weight_decay: 0.05
