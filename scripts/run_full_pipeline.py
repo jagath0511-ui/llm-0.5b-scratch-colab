@@ -443,20 +443,42 @@ def _iter_hf_domain_records(
 
         try:
             _log(f"  Streaming {domain} from {cand.name} (config={cand.config}, split={cand.split})")
-            ds = hf_datasets.load_dataset(
-                cand.name,
-                name=cand.config,
-                split=cand.split,
-                streaming=True,
-            )
+            if cand.config and cand.config.startswith("data/"):
+                ds = hf_datasets.load_dataset(
+                    cand.name,
+                    data_dir=cand.config,
+                    split=cand.split,
+                    streaming=True,
+                )
+            else:
+                ds = hf_datasets.load_dataset(
+                    cand.name,
+                    name=cand.config,
+                    split=cand.split,
+                    streaming=True,
+                )
             text_field = cand.text_field
+            empty_streak = 0
             for row in ds:
                 if yielded >= max_docs:
+                    _log(
+                        f"  Completed domain={domain}: yielded {yielded}/{max_docs} docs "
+                        f"(last source={cand.name}, config={cand.config})"
+                    )
                     return
                 text = str(row.get(text_field, "") or "")
                 if not text:
+                    empty_streak += 1
+                    if empty_streak >= 20:
+                        _log(
+                            f"  WARNING: {domain} candidate {cand.name} (config={cand.config}) "
+                            f"hit {empty_streak} consecutive empty rows for text_field={text_field!r}; "
+                            f"available keys={list(row.keys())[:10]}. Falling back to next candidate."
+                        )
+                        break
                     continue
-                filename = row.get("path") or row.get("filename")
+                empty_streak = 0
+                filename = row.get("path") or row.get("filename") or row.get("file_path")
                 yield {
                     "text": text,
                     "domain": domain,
@@ -464,6 +486,11 @@ def _iter_hf_domain_records(
                     "source": cand.name,
                 }
                 yielded += 1
+                if yielded % 1000 == 0:
+                    _log(
+                        f"  Stream progress {domain}: yielded {yielded}/{max_docs} docs "
+                        f"from {cand.name} (config={cand.config})"
+                    )
         except Exception as exc:
             _log(
                 f"  Fallback triggered for {domain} candidate {cand.name} ({cand.config}): "
@@ -473,6 +500,8 @@ def _iter_hf_domain_records(
 
     if yielded == 0:
         _log(f"  WARNING: 0 documents streamed for domain={domain} across all candidates.")
+    else:
+        _log(f"  Completed domain={domain}: yielded {yielded}/{max_docs} docs across candidates.")
 
 
 # ---------------------------------------------------------------------------

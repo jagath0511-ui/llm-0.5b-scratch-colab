@@ -1564,7 +1564,10 @@ def check_dataset_access(
         return result
 
     try:
-        builder = hf_datasets.load_dataset_builder(dataset_name, name=config_name)
+        if config_name and config_name.startswith("data/"):
+            builder = hf_datasets.load_dataset_builder(dataset_name, data_dir=config_name)
+        else:
+            builder = hf_datasets.load_dataset_builder(dataset_name, name=config_name)
         info = builder.info
         result["license"] = getattr(info, "license", None)
         features = getattr(info, "features", None)
@@ -1739,12 +1742,21 @@ def run_streaming_pipeline(
                 sel = info["selected"]
                 if sel is None:
                     continue
-                ds = hf_datasets.load_dataset(
-                    sel["name"],
-                    name=sel["config"],
-                    split=sel["split"],
-                    streaming=True,
-                )
+                cfg_name = sel["config"]
+                if cfg_name and cfg_name.startswith("data/"):
+                    ds = hf_datasets.load_dataset(
+                        sel["name"],
+                        data_dir=cfg_name,
+                        split=sel["split"],
+                        streaming=True,
+                    )
+                else:
+                    ds = hf_datasets.load_dataset(
+                        sel["name"],
+                        name=cfg_name,
+                        split=sel["split"],
+                        streaming=True,
+                    )
                 text_field = sel["text_field"]
                 for row in ds:
                     text = str(row.get(text_field, "") or "")

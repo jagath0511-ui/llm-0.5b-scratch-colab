@@ -55,151 +55,153 @@ filters:
   audit_kept_samples: 50
   audit_rejected_samples: 50
 
-# Candidate open Hugging Face datasets per domain in fallback order.
-# Live accessibility/gating MUST be probed via check_dataset_access() before streaming.
+# Candidate open ungated pure-Parquet Hugging Face datasets per domain in fallback order.
+# Live-verified ungated (gated=False), pure Parquet (no legacy .py scripts), non-empty text.
+# Note: bigcode/the-stack-smol and nampdn-ai/tiny-codes are gated=auto on HF;
+# AI-MO/NuminaMath-CoT was renamed to project-numina/NuminaMath-CoT.
 datasets:
   python:
-    - name: HuggingFaceTB/smollm-corpus
-      config: python-edu
+    - name: hasankursun/github-code-2025-language-split
+      config: python
       split: train
-      text_field: text
+      text_field: content
       streaming: true
       gated: false
-      license_note: "Open educational Python corpus; verify card live"
-    - name: codeparrot/github-code-clean
-      config: Python-all
+      license_note: "Ungated pure-Parquet Python GitHub code (2893 shards, 17/19 filter kept)"
+    - name: Nan-Do/code-search-net-python
+      config: null
       split: train
       text_field: code
       streaming: true
       gated: false
-      license_note: "Filtered open-source GitHub Python subset"
+      license_note: "Ungated pure-Parquet Python functions (4 shards, 20/20 filter kept)"
+    - name: angie-chen55/python-github-code
+      config: null
+      split: train
+      text_field: code
+      streaming: true
+      gated: false
+      license_note: "Ungated pure-Parquet Python GitHub code (108 shards, 12/19 filter kept)"
     - name: iamtarun/python_code_instructions_18k_alpaca
       config: null
       split: train
       text_field: output
       streaming: true
       gated: false
-      license_note: "Open Python instructions fallback"
+      license_note: "Ungated pure-Parquet Python instructions fallback (16/20 filter kept)"
 
   c_cpp:
-    - name: bigcode/the-stack-v2
-      config: C
+    - name: Reset23/the-stack-v2-filtered-cpp
+      config: null
       split: train
       text_field: content
       streaming: true
-      gated: true
-      license_note: "Free gated HF license acceptance required; check live"
-    - name: bigcode/starcoderdata
-      config: c
-      split: train
-      text_field: content
-      streaming: true
-      gated: true
-      license_note: "Free gated HF license acceptance required; C subset"
-    - name: bigcode/starcoderdata
+      gated: false
+      license_note: "Ungated pure-Parquet filtered C++ subset (6 shards, 16/20 filter kept)"
+    - name: hasankursun/github-code-2025-language-split
       config: cpp
       split: train
       text_field: content
       streaming: true
-      gated: true
-      license_note: "Free gated HF license acceptance required; C++ subset"
-    - name: codeparrot/github-code-clean
-      config: C-all
+      gated: false
+      license_note: "Ungated pure-Parquet C++ GitHub code (798 shards, 10/20 filter kept)"
+    - name: hasankursun/github-code-2025-language-split
+      config: c
       split: train
-      text_field: code
+      text_field: content
       streaming: true
       gated: false
-      license_note: "Open fallback for C sources"
-    - name: codeparrot/github-code-clean
-      config: C++-all
-      split: train
-      text_field: code
-      streaming: true
-      gated: false
-      license_note: "Open fallback for C++ sources"
+      license_note: "Ungated pure-Parquet C GitHub code (1705 shards, 7/11 filter kept)"
 
   javascript:
-    - name: bigcode/starcoderdata
+    - name: ThomasTheMaker/arc-stack-javascript
+      config: null
+      split: train
+      text_field: content
+      streaming: true
+      gated: false
+      license_note: "Ungated pure-Parquet JavaScript code (310 shards, 14/20 filter kept)"
+    - name: angie-chen55/javascript-github-code
+      config: null
+      split: train
+      text_field: code
+      streaming: true
+      gated: false
+      license_note: "Ungated pure-Parquet JavaScript GitHub code (183 shards, 13/20 filter kept)"
+    - name: hasankursun/github-code-2025-language-split
       config: javascript
       split: train
       text_field: content
       streaming: true
-      gated: true
-      license_note: "Free gated HF license acceptance required; JS subset"
-    - name: codeparrot/github-code-clean
-      config: JavaScript-all
-      split: train
-      text_field: code
-      streaming: true
       gated: false
-      license_note: "Open fallback for JavaScript sources"
+      license_note: "Ungated pure-Parquet JavaScript GitHub code (670 shards, 5/10 filter kept)"
 
   math:
-    - name: open-web-math/open-web-math
-      config: null
-      split: train
-      text_field: text
-      streaming: true
-      gated: false
-      license_note: "Filtered open web mathematics corpus"
-    - name: AI-MO/NuminaMath-CoT
-      config: null
-      split: train
-      text_field: solution
-      streaming: true
-      gated: false
-      license_note: "Chain-of-thought math derivations"
-    - name: microsoft/orca-math-word-problems-200k
-      config: null
-      split: train
-      text_field: answer
-      streaming: true
-      gated: false
-      license_note: "Worked math word problem solutions"
-    - name: meta-math/MetaMathQA
-      config: null
-      split: train
-      text_field: response
-      streaming: true
-      gated: false
-      license_note: "Augmented math reasoning fallback"
-
-  science:
     - name: HuggingFaceTB/finemath
       config: finemath-4plus
       split: train
       text_field: text
       streaming: true
       gated: false
-      license_note: "High-density math/science web subset"
-    - name: camel-ai/physics
-      config: null
-      split: train
-      text_field: message_2
-      streaming: true
-      gated: false
-      license_note: "Physics derivations and explanations"
-    - name: camel-ai/chemistry
-      config: null
-      split: train
-      text_field: message_2
-      streaming: true
-      gated: false
-      license_note: "Chemistry explanations and stoichiometry"
-    - name: camel-ai/biology
-      config: null
-      split: train
-      text_field: message_2
-      streaming: true
-      gated: false
-      license_note: "Biology concepts and mechanisms"
+      license_note: "Ungated pure-Parquet filtered mathematics corpus (64 shards, 13/20 filter kept)"
     - name: open-web-math/open-web-math
       config: null
       split: train
       text_field: text
       streaming: true
       gated: false
-      license_note: "Science/CS theory slice fallback"
+      license_note: "Ungated pure-Parquet open web mathematics corpus (114 shards, 10/15 filter kept)"
+    - name: project-numina/NuminaMath-CoT
+      config: null
+      split: train
+      text_field: solution
+      streaming: true
+      gated: false
+      license_note: "Ungated pure-Parquet CoT math derivations (renamed from AI-MO/NuminaMath-CoT, 20/20 kept)"
+    - name: meta-math/MetaMathQA
+      config: null
+      split: train
+      text_field: response
+      streaming: true
+      gated: false
+      license_note: "Ungated pure-Parquet augmented math reasoning fallback (20/20 filter kept)"
+
+  science:
+    - name: HuggingFaceTB/finemath
+      config: infiwebmath-4plus
+      split: train
+      text_field: text
+      streaming: true
+      gated: false
+      license_note: "Ungated pure-Parquet high-density STEM/math corpus (32 shards, 16/20 filter kept)"
+    - name: HuggingFaceTB/finemath
+      config: finemath-4plus
+      split: train
+      text_field: text
+      streaming: true
+      gated: false
+      license_note: "Ungated pure-Parquet math/science web subset (64 shards, 13/20 filter kept)"
+    - name: camel-ai/physics
+      config: null
+      split: train
+      text_field: message_2
+      streaming: true
+      gated: false
+      license_note: "Ungated physics derivations fallback (zip archive; 20/20 filter kept)"
+    - name: camel-ai/chemistry
+      config: null
+      split: train
+      text_field: message_2
+      streaming: true
+      gated: false
+      license_note: "Ungated chemistry explanations fallback"
+    - name: camel-ai/biology
+      config: null
+      split: train
+      text_field: message_2
+      streaming: true
+      gated: false
+      license_note: "Ungated biology explanations fallback"
 
 # Positive STEM notation and terminology signals for math/science density gate
 stem_positive_signals:
