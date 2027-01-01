@@ -1,0 +1,140 @@
+# Stage 1: Domain-Specific 32,768-Vocab STEM & Code BPE Tokenizer
+# Specification matches PLAN.md Section 5.
+
+vocab_size: 32768
+min_frequency: 2
+byte_level: true
+split_digits: true
+preserve_case: true
+preserve_unicode: true
+
+# Fixed reserved special tokens (IDs 0..31 exact)
+special_tokens:
+  0: "<|pad|>"
+  1: "<|bos|>"
+  2: "<|eos|>"
+  3: "<|unk|>"
+  4: "<|system|>"
+  5: "<|user|>"
+  6: "<|assistant|>"
+  7: "<|end_turn|>"
+  8: "<|code_start|>"
+  9: "<|code_end|>"
+  10: "<|math_start|>"
+  11: "<|math_end|>"
+  12: "<|think_start|>"
+  13: "<|think_end|>"
+  14: "<|lang_py|>"
+  15: "<|lang_c|>"
+  16: "<|lang_cpp|>"
+  17: "<|lang_js|>"
+  18: "<|lang_math|>"
+  19: "<|lang_sci|>"
+  20: "<|reserved_0|>"
+  21: "<|reserved_1|>"
+  22: "<|reserved_2|>"
+  23: "<|reserved_3|>"
+  24: "<|reserved_4|>"
+  25: "<|reserved_5|>"
+  26: "<|reserved_6|>"
+  27: "<|reserved_7|>"
+  28: "<|reserved_8|>"
+  29: "<|reserved_9|>"
+  30: "<|reserved_10|>"
+  31: "<|reserved_11|>"
+
+# Explicit indentation runs (ordered longest-first for greedy isolation)
+indentation_runs:
+  - "        " # 8 spaces
+  - "    "     # 4 spaces
+  - "  "       # 2 spaces
+  - "\t"       # tab
+
+# Multi-character operators & delimiters across C/C++, JavaScript, and Python
+operators:
+  c_cpp:
+    - "->"
+    - "::"
+    - "<<"
+    - ">>"
+    - "<<="
+    - ">>="
+    - "<="
+    - ">="
+    - "=="
+    - "!="
+    - "&&"
+    - "||"
+    - "++"
+    - "--"
+    - "+="
+    - "-="
+    - "*="
+    - "/="
+    - "%="
+    - "&="
+    - "|="
+    - "^="
+    - "/*"
+    - "*/"
+    - "//"
+    - "..."
+    - "##"
+    - "template<"
+  javascript:
+    - "==="
+    - "!=="
+    - "=>"
+    - "?."
+    - "??"
+    - "??="
+    - "**"
+    - "**="
+    - ">>>"
+    - ">>>="
+    - "`"
+    - "${"
+  python:
+    - "//"
+    - "//="
+    - "**"
+    - "**="
+    - ":="
+    - "->"
+    - '"""'
+    - "'''"
+    - "!="
+    - "=="
+
+# Common LaTeX commands from PLAN.md Section 5
+latex_commands:
+  - "\\frac"
+  - "\\sqrt"
+  - "\\sum"
+  - "\\int"
+  - "\\prod"
+  - "\\lim"
+  - "\\partial"
+  - "\\nabla"
+  - "\\infty"
+  - "\\approx"
+  - "\\equiv"
+  - "\\neq"
+  - "\\leq"
+  - "\\geq"
+  - "\\in"
+  - "\\notin"
+  - "\\subset"
+  - "\\forall"
+  - "\\exists"
+  - "\\rightarrow"
+  - "\\Rightarrow"
+  - "\\iff"
+  - "\\cdot"
+  - "\\times"
+  - "\\pm"
+  - "\\begin"
+  - "\\end"
+  - "\\text"
+  - "\\mathbf"
+  - "\\mathrm"
