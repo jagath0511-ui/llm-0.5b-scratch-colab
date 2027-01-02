@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import sys
@@ -633,29 +634,24 @@ def open_source_stream(
                 "returned zero parquet/jsonl files for last_n_files split."
             )
         train_files, reserved_val_files = split_train_val_files(all_files, val_files)
-        chosen_files = reserved_val_files if is_val else train_files
-        urls = [
-            f"hf://datasets/{name}@{revision}/{rel_path}"
-            for rel_path in chosen_files
-        ]
-        if all(p.endswith(".parquet") for p in chosen_files):
-            ds = hf_datasets.load_dataset(
-                "parquet",
-                data_files={"split": urls},
-                split="split",
-                streaming=True,
-            )
+        if is_val:
+            ordered_files = list(reserved_val_files)
         else:
+            ordered_files = list(train_files)
+            random.Random(shuffle_seed).shuffle(ordered_files)
+        for file_idx, rel_path in enumerate(ordered_files):
+            url = f"hf://datasets/{name}@{revision}/{rel_path}"
+            fmt = "parquet" if rel_path.endswith(".parquet") else "json"
             ds = hf_datasets.load_dataset(
-                "json",
-                data_files={"split": urls},
+                fmt,
+                data_files={"split": [url]},
                 split="split",
                 streaming=True,
             )
-        if not is_val and shuffle_buffer_size > 0:
-            ds = ds.shuffle(seed=shuffle_seed, buffer_size=shuffle_buffer_size)
-        for row in ds:
-            yield dict(row)
+            if not is_val and shuffle_buffer_size > 0:
+                ds = ds.shuffle(seed=shuffle_seed + file_idx, buffer_size=shuffle_buffer_size)
+            for row in ds:
+                yield dict(row)
         return
 
     if val_strategy == "topic_hash":
@@ -793,6 +789,9 @@ def _build_one_source(
 
     tokens_added = 0
     processed = 0
+    kept = 0
+    next_pct_milestone = 10
+    source_id = str(source["id"])
     for row in rows_iter:
         if tokens_added >= quota_tokens:
             break
@@ -807,24 +806,33 @@ def _build_one_source(
         )
         if not fres.kept:
             writer.record_rejection(fres.reason)
-            continue
+        else:
+            unique, dup_reason = deduper.check_and_add(clean_text)
+            if not unique:
+                writer.record_rejection(dup_reason)
+            else:
+                tok_ids = _extract_token_ids(tokenizer.encode(clean_text))
+                if not tok_ids:
+                    writer.record_rejection("rejected_empty_tokens")
+                else:
+                    added = writer.add_document(
+                        tok_ids,
+                        domain=fres.domain,
+                        source_dataset=str(source["name"]),
+                    )
+                    tokens_added += added
+                    kept += 1
 
-        unique, dup_reason = deduper.check_and_add(clean_text)
-        if not unique:
-            writer.record_rejection(dup_reason)
-            continue
-
-        tok_ids = _extract_token_ids(tokenizer.encode(clean_text))
-        if not tok_ids:
-            writer.record_rejection("rejected_empty_tokens")
-            continue
-
-        added = writer.add_document(
-            tok_ids,
-            domain=fres.domain,
-            source_dataset=str(source["name"]),
-        )
-        tokens_added += added
+        pct = (tokens_added * 100.0 / quota_tokens) if quota_tokens > 0 else 100.0
+        crossed_milestone = pct >= next_pct_milestone
+        if processed % 2_000 == 0 or crossed_milestone:
+            if crossed_milestone:
+                next_pct_milestone = (int(pct // 10) + 1) * 10
+            print(
+                f"[{label}] {source_id}: {tokens_added:,}/{quota_tokens:,} ({pct:.1f}%) "
+                f"| processed={processed:,} | kept={kept:,}",
+                flush=True,
+            )
 
     writer.flush_shard()
     meta = writer.manifest_dict()

@@ -1171,3 +1171,122 @@ def test_tokenizer_sha256_verification_refuses_mismatch(tmp_path: Path, monkeypa
                 str(tmp_path / "val"),
             ]
         )
+
+
+def test_open_source_stream_lazy_per_file_and_deterministic_shuffle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import random
+    import types
+
+    from scripts.build_data_v2 import open_source_stream
+
+    all_files = [f"data/part-{i:04d}.parquet" for i in range(10)] + ["data/val-0000.parquet"]
+    expected_train = list(all_files[:-2])
+    random.Random(42).shuffle(expected_train)
+    assert expected_train != all_files[:-2]
+
+    expected_val = list(all_files[-2:])
+
+    class _FakeHfApi:
+        def list_repo_files(self, repo_id: str, repo_type: str, revision: str) -> list[str]:
+            return list(reversed(all_files))
+
+    calls: list[tuple[str, str, int | None, int | None]] = []
+
+    class _FakeDataset:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.shuffle_seed: int | None = None
+            self.buffer_size: int | None = None
+
+        def shuffle(self, seed: int, buffer_size: int) -> "_FakeDataset":
+            self.shuffle_seed = seed
+            self.buffer_size = buffer_size
+            return self
+
+        def __iter__(self):
+            calls.append((self.url, "parquet" if self.url.endswith(".parquet") else "json", self.shuffle_seed, self.buffer_size))
+            yield {"file": self.url}
+
+    def _fake_load_dataset(fmt: str, data_files: dict[str, list[str]], split: str, streaming: bool):
+        assert split == "split"
+        assert streaming is True
+        urls = data_files["split"]
+        assert len(urls) == 1
+        assert fmt == ("parquet" if urls[0].endswith(".parquet") else "json")
+        return _FakeDataset(urls[0])
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(HfApi=_FakeHfApi))
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_fake_load_dataset))
+
+    src = {
+        "id": "lazy_test",
+        "name": "org/ds",
+        "revision": "abc123",
+        "val_strategy": "last_n_files",
+        "val_files": 2,
+    }
+
+    # Train: deterministically shuffled, single-file lazy load, per-file shuffle seed offset.
+    train_rows = list(open_source_stream(src, is_val=False, shuffle_seed=42, shuffle_buffer_size=128))
+    expected_train_urls = [f"hf://datasets/org/ds@abc123/{p}" for p in expected_train]
+    assert [r["file"] for r in train_rows] == expected_train_urls
+    assert [c[0] for c in calls] == expected_train_urls
+    assert [c[2] for c in calls] == [42 + i for i in range(len(expected_train))]
+    assert all(c[3] == 128 for c in calls)
+
+    # Stopping early only opens the first file.
+    calls.clear()
+    first_train = next(open_source_stream(src, is_val=False, shuffle_seed=42, shuffle_buffer_size=128))
+    assert first_train["file"] == expected_train_urls[0]
+    assert len(calls) == 1
+
+    # Val: strictly isolated, sorted order, no shuffle.
+    calls.clear()
+    val_rows = list(open_source_stream(src, is_val=True, shuffle_seed=42, shuffle_buffer_size=128))
+    expected_val_urls = [f"hf://datasets/org/ds@abc123/{p}" for p in expected_val]
+    assert [r["file"] for r in val_rows] == expected_val_urls
+    assert all(c[2] is None and c[3] is None for c in calls)
+    assert set(expected_train_urls).isdisjoint(expected_val_urls)
+
+
+def test_build_one_source_progress_prints(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts.build_data_v2 import _build_one_source
+
+    src = {
+        "id": "prog_src",
+        "name": "fake/prog",
+        "domain": "py",
+        "filter_kind": "code",
+        "text_field": "content",
+        "filename_field": "file_path",
+    }
+    deduper = ExactAndNearDeduplicator(ngram=5, num_perm=64, threshold=0.85, never_flush_window=True)
+    # 2,000 rejected rows followed by 1 kept row meeting quota.
+    rows = [{"file_path": "notes.txt", "content": CLEAN_PYTHON} for _ in range(2_000)]
+    rows.append({"file_path": "ok.py", "content": CLEAN_PYTHON})
+
+    _build_one_source(
+        source=src,
+        rows_iter=rows,
+        out_dir=tmp_path,
+        prefix="prog_src",
+        quota_tokens=10,
+        tokenizer=_DummyTokenizer(),
+        tokenizer_sha256="tok",
+        special_tokens=dict(SPECIAL_TOKEN_IDS),
+        filter_cfg=FilterConfig(),
+        allowed_extensions=frozenset({".py"}),
+        deduper=deduper,
+        shard_tokens=1_000,
+        cosmo_min_distinct=5,
+        pes2o_max_chars=24_000,
+        label="train",
+    )
+    out = capsys.readouterr().out.strip().splitlines()
+    assert any("[train] prog_src: 0/10 (0.0%) | processed=2,000 | kept=0" in line for line in out)
+    assert any("processed=2,001 | kept=1" in line for line in out)
