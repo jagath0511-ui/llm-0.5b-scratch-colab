@@ -38,6 +38,8 @@ max_steps: 4578
 use_gradient_checkpointing: false
 chunked_ce_size: 4096
 max_vram_gib: 13.5
+# T4 benchmark: +16.9% tok/s, 4.50 GiB VRAM, +0.01% loss diff, 0 skips — opt-in flag ready pending sign-off
+compile_backbone: false
 
 # Evaluation, monitoring & auto-recovery
 eval_interval: 250

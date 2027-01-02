@@ -74,6 +74,7 @@ class PretrainSettings:
     max_steps: int = 10000
 
     use_gradient_checkpointing: bool = True
+    compile_backbone: bool = False
     chunked_ce_size: int = 1024
     max_vram_gib: float = 13.5
 
@@ -793,6 +794,14 @@ def train_pretrain(
     model = model.to(dev)
     if hasattr(model, "model") and hasattr(model.model, "gradient_checkpointing"):
         model.model.gradient_checkpointing = use_grad_ckpt
+    if (
+        bool(_cfg_get(cfg, "compile_backbone", default=False))
+        and dev.type == "cuda"
+        and hasattr(model, "model")
+        and hasattr(model.model, "compile")
+    ):
+        model.model.compile()
+        print("Enabled backbone compilation via model.model.compile() (lm_head uncompiled)", flush=True)
 
     exact_params = count_params(model)
     amp_enabled = use_fp16 and dev.type == "cuda"
