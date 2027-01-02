@@ -1,0 +1,226 @@
+# Data v2: Curated 300M-Token STEM & Code Mixture Configuration
+# 1 epoch = 4,578 steps x 65,536 tok/step = 300,023,808 tokens (~300M unique train tokens)
+# $0 Budget — 100% open/free Hugging Face datasets.
+#
+# NOTE: Pin each source's `revision` from `main` to an exact HF commit SHA
+# before launching the full 300M build so runs are byte-reproducible.
+
+version: 2
+strict_stem_only: true
+expected_tokenizer_sha256: "0d979c311a0232516457b184c64a88dd0755dce9cc30bc27ba84a81a3957f776"
+target_total_tokens: 300_000_000
+steps_reference: 4578
+tokens_per_step: 65536
+shard_tokens: 25_000_000
+
+# Normalized target mixture (sums to 1.00)
+target_mixture:
+  py: 0.25    # 75M
+  c: 0.08     # 24M
+  cpp: 0.14   # 42M
+  js: 0.13    # 39M
+  math: 0.25  # 75M
+  sci: 0.15   # 45M (camel-ai 18M + cosmopedia-v2 18M + peS2o 9M)
+
+# Validation set: 6 isolated folders (py, c, cpp, js, math, sci), ~300k tokens each
+val_domains:
+  py: 300_000
+  c: 300_000
+  cpp: 300_000
+  js: 300_000
+  math: 300_000
+  sci: 300_000
+
+# Allowed source file extensions for code domains
+allowed_extensions:
+  - .py
+  - .c
+  - .h
+  - .cpp
+  - .hpp
+  - .cc
+  - .js
+  - .mjs
+
+# Fixed special tokens (matching tokenizer.json)
+special_tokens:
+  pad: { token: "<|pad|>", id: 0 }
+  bos: { token: "<|bos|>", id: 1 }
+  eos: { token: "<|eos|>", id: 2 }
+  unk: { token: "<|unk|>", id: 3 }
+  lang_py: { token: "<|lang_py|>", id: 14 }
+  lang_c: { token: "<|lang_c|>", id: 15 }
+  lang_cpp: { token: "<|lang_cpp|>", id: 16 }
+  lang_js: { token: "<|lang_js|>", id: 17 }
+  lang_math: { token: "<|lang_math|>", id: 18 }
+  lang_sci: { token: "<|lang_sci|>", id: 19 }
+
+# Filtering, global deduplication, and shard packing thresholds
+filters:
+  min_chars: 100
+  max_chars: 100_000
+  max_line_length: 200
+  avg_line_length: 100
+  min_alnum_ratio: 0.25
+  min_stem_hits: 3
+  min_stem_density: 0.01
+  cosmopedia_min_distinct_science_terms: 5
+  pes2o_max_chars: 24_000
+  minhash_ngram: 5
+  minhash_num_perm: 128
+  minhash_threshold: 0.85
+  never_flush_window: true
+  dedup_window_size: null
+  shard_tokens: 25_000_000
+  val_tokens_per_domain: 300_000
+  audit_kept_samples: 50
+  audit_rejected_samples: 50
+
+# Streaming shuffle parameters
+shuffle:
+  seed: 42
+  buffer_size: 10_000
+
+# Exact Data v2 sources and hard per-source quotas (in tokens).
+# Sum of train quota_tokens = 300,000,000 exactly.
+sources:
+  - id: hasankursun_python
+    name: hasankursun/github-code-2025-language-split
+    config: python
+    split: train
+    revision: fef0cd15491d11b7c678085b8bdb9e7d14b46159
+    domain: py
+    filter_kind: code
+    text_field: content
+    filename_field: file_path
+    quota_tokens: 75_000_000
+    val_strategy: last_n_files
+    val_files: 2
+    val_quota_tokens: 300_000
+
+  - id: hasankursun_c
+    name: hasankursun/github-code-2025-language-split
+    config: c
+    split: train
+    revision: fef0cd15491d11b7c678085b8bdb9e7d14b46159
+    domain: c
+    filter_kind: code
+    text_field: content
+    filename_field: file_path
+    quota_tokens: 24_000_000
+    val_strategy: last_n_files
+    val_files: 2
+    val_quota_tokens: 300_000
+
+  - id: reset23_cpp
+    name: Reset23/the-stack-v2-filtered-cpp
+    config: null
+    split: train
+    revision: 742e809713bea2b09576f63422b3b8ed47ed4f65
+    domain: cpp
+    filter_kind: code
+    text_field: content
+    filename_field: path
+    data_file_prefix: data/train-
+    quota_tokens: 42_000_000
+    val_strategy: last_n_files
+    val_files: 1
+    val_quota_tokens: 300_000
+
+  - id: arc_stack_js
+    name: ThomasTheMaker/arc-stack-javascript
+    config: null
+    split: train
+    revision: 390daec7f91b3a6049e59644e53ddfb5e449e71f
+    domain: js
+    filter_kind: code
+    text_field: content
+    filename_field: max_stars_repo_path
+    quota_tokens: 39_000_000
+    val_strategy: last_n_files
+    val_files: 2
+    val_quota_tokens: 300_000
+
+  - id: finemath_4plus
+    name: HuggingFaceTB/finemath
+    config: finemath-4plus
+    split: train
+    revision: e92b25a616738fe95dc186b64dfb19f9c8525594
+    domain: math
+    filter_kind: math
+    text_field: text
+    filename_field: null
+    quota_tokens: 75_000_000
+    val_strategy: last_n_files
+    val_files: 1
+    val_quota_tokens: 300_000
+
+  - id: camel_physics
+    name: camel-ai/physics
+    config: null
+    split: train
+    revision: a7a962cb4da69bc7c9d1a41231066cffc5eec93d
+    domain: sci
+    filter_kind: camel_ai
+    text_field: message_2
+    filename_field: null
+    quota_tokens: 6_000_000
+    val_strategy: topic_hash
+    val_topic_mod: 20
+    val_quota_tokens: 40_000
+
+  - id: camel_chemistry
+    name: camel-ai/chemistry
+    config: null
+    split: train
+    revision: 16b27e68de06f5ae6958111834efb7a90a8b8d81
+    domain: sci
+    filter_kind: camel_ai
+    text_field: message_2
+    filename_field: null
+    quota_tokens: 6_000_000
+    val_strategy: topic_hash
+    val_topic_mod: 20
+    val_quota_tokens: 40_000
+
+  - id: camel_biology
+    name: camel-ai/biology
+    config: null
+    split: train
+    revision: 47548972e88339ce263dd4b3efe234cfebfbbd64
+    domain: sci
+    filter_kind: camel_ai
+    text_field: message_2
+    filename_field: null
+    quota_tokens: 6_000_000
+    val_strategy: topic_hash
+    val_topic_mod: 20
+    val_quota_tokens: 40_000
+
+  - id: cosmopedia_v2_sci
+    name: HuggingFaceTB/smollm-corpus
+    config: cosmopedia-v2
+    split: train
+    revision: 3ba9d605774198c5868892d7a8deda78031a781f
+    domain: sci
+    filter_kind: cosmopedia_sci
+    text_field: text
+    filename_field: null
+    quota_tokens: 18_000_000
+    val_strategy: last_n_files
+    val_files: 1
+    val_quota_tokens: 120_000
+
+  - id: pes2o_sci
+    name: common-pile/peS2o
+    config: null
+    split: train
+    revision: 2caeba1585aaafa3c965410d80af85b09ed11cd9
+    domain: sci
+    filter_kind: pes2o_sci
+    text_field: text
+    filename_field: null
+    quota_tokens: 9_000_000
+    val_strategy: last_n_files
+    val_files: 1
+    val_quota_tokens: 60_000

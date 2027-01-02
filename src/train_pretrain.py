@@ -88,6 +88,7 @@ class PretrainSettings:
     checkpoint_minutes: int = 20
     max_full_checkpoints: int = 2
     save_fp16_snapshot: bool = True
+    milestone_steps: tuple[int, ...] = ()
 
     seed: int = 42
     perm_seed: int | None = None
@@ -113,6 +114,13 @@ def load_pretrain_settings(yaml_path: str | Path) -> PretrainSettings:
             kwargs["peak_lr"] = float(val)
         elif key == "min_learning_rate" and "min_lr" not in raw:
             kwargs["min_lr"] = float(val)
+        elif key == "milestone_steps":
+            if val is None:
+                kwargs["milestone_steps"] = ()
+            elif isinstance(val, (list, tuple)):
+                kwargs["milestone_steps"] = tuple(sorted({int(s) for s in val}))
+            else:
+                raise ValueError(f"Expected list/tuple for milestone_steps, got {type(val).__name__}")
         elif key in valid_keys:
             kwargs[key] = val
 
@@ -443,6 +451,8 @@ def save_checkpoint(
     data_cursor: Mapping[str, Any] | None = None,
     config: Mapping[str, Any] | None = None,
     tokenizer_sha256: str = "",
+    data_manifest_sha256: str = "",
+    metrics_path: str | Path | None = None,
     rng_states: Mapping[str, Any] | None = None,
     drive_dir: str | Path | None = None,
     max_full_checkpoints: int | None = 2,
@@ -451,7 +461,8 @@ def save_checkpoint(
     """Save a complete resumable training checkpoint atomically.
 
     Stores: model, optimizer, scaler, step, tokens_seen, best_val_loss, lr,
-    lr_scale, data_cursor, rng_states, config, and tokenizer_sha256.
+    lr_scale, data_cursor, rng_states, config, tokenizer_sha256, and
+    data_manifest_sha256.
     """
     target = Path(path)
     cursor = dict(data_cursor) if data_cursor is not None else {
@@ -473,6 +484,7 @@ def save_checkpoint(
         "rng_states": dict(rng_states) if rng_states is not None else capture_rng_states(),
         "config": dict(config) if config is not None else {},
         "tokenizer_sha256": str(tokenizer_sha256),
+        "data_manifest_sha256": str(data_manifest_sha256),
     }
     _atomic_torch_save(payload, target)
 
@@ -501,6 +513,10 @@ def save_checkpoint(
                 snap_src = target.parent / f"snapshot_fp16_step_{int(step):06d}.pt"
                 if snap_src.is_file():
                     _atomic_copy(snap_src, drive_path / snap_src.name)
+            if metrics_path is not None:
+                mp = Path(metrics_path)
+                if mp.is_file():
+                    _atomic_copy(mp, drive_path / mp.name)
 
     return target
 
@@ -748,6 +764,8 @@ def train_pretrain(
     checkpoint_minutes = int(_cfg_get(cfg, "checkpoint_minutes", default=20))
     max_full_checkpoints = int(_cfg_get(cfg, "max_full_checkpoints", default=2))
     save_fp16 = bool(_cfg_get(cfg, "save_fp16_snapshot", default=False))
+    raw_milestones = _cfg_get(cfg, "milestone_steps", default=()) or ()
+    milestone_steps = {int(s) for s in raw_milestones}
     spike_factor = float(_cfg_get(cfg, "spike_factor", default=3.0))
     spike_window = int(_cfg_get(cfg, "spike_window", default=20))
     scaler_collapse_threshold = float(_cfg_get(cfg, "scaler_collapse_threshold", default=1.0))
@@ -799,6 +817,8 @@ def train_pretrain(
     lr_scale = 1.0
     last_good_ckpt_path: Path | None = None
 
+    current_manifest_sha = compute_file_sha256(getattr(dataset, "manifest_path", None))
+
     if resume_path is not None:
         ckpt_target = Path(resume_path)
         ckpt = load_checkpoint(
@@ -809,6 +829,14 @@ def train_pretrain(
             map_location=dev,
             restore_rng=True,
         )
+        ckpt_manifest_sha = str(ckpt.get("data_manifest_sha256", "") or "")
+        if ckpt_manifest_sha and current_manifest_sha and ckpt_manifest_sha != current_manifest_sha:
+            raise ValueError(
+                "Data manifest SHA-256 mismatch on --resume: "
+                f"checkpoint recorded {ckpt_manifest_sha}, "
+                f"but current dataset manifest ({getattr(dataset, 'manifest_path', '')}) is "
+                f"{current_manifest_sha}. Refusing to resume on mismatched data."
+            )
         step = int(ckpt["step"])
         tokens_seen = int(ckpt["tokens_seen"])
         best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
@@ -1013,6 +1041,8 @@ def train_pretrain(
                     data_cursor=data_cursor,
                     config=config_snapshot,
                     tokenizer_sha256=tokenizer_sha256,
+                    data_manifest_sha256=current_manifest_sha,
+                    metrics_path=metrics_path,
                     drive_dir=drive_dir,
                     max_full_checkpoints=max_full_checkpoints,
                     save_fp16=False,
@@ -1056,6 +1086,8 @@ def train_pretrain(
                 data_cursor=data_cursor,
                 config=config_snapshot,
                 tokenizer_sha256=tokenizer_sha256,
+                data_manifest_sha256=current_manifest_sha,
+                metrics_path=metrics_path,
                 drive_dir=drive_dir,
                 max_full_checkpoints=None,
                 save_fp16=False,
@@ -1074,12 +1106,37 @@ def train_pretrain(
                 data_cursor=data_cursor,
                 config=config_snapshot,
                 tokenizer_sha256=tokenizer_sha256,
+                data_manifest_sha256=current_manifest_sha,
+                metrics_path=metrics_path,
                 drive_dir=drive_dir,
                 max_full_checkpoints=max_full_checkpoints,
                 save_fp16=save_fp16,
             )
             last_good_ckpt_path = latest_path
             last_ckpt_time = time.perf_counter()
+
+        # Preserve explicit milestone checkpoints separately from ckpt_step_*.pt pruning
+        if step in milestone_steps:
+            milestone_path = output_dir / f"milestone_step_{step:06d}.pt"
+            save_checkpoint(
+                milestone_path,
+                model,
+                optimizer,
+                scaler,
+                step=step,
+                tokens_seen=tokens_seen,
+                best_val_loss=best_val_loss,
+                lr=lr,
+                lr_scale=lr_scale,
+                data_cursor=data_cursor,
+                config=config_snapshot,
+                tokenizer_sha256=tokenizer_sha256,
+                data_manifest_sha256=current_manifest_sha,
+                metrics_path=metrics_path,
+                drive_dir=drive_dir,
+                max_full_checkpoints=None,
+                save_fp16=False,
+            )
 
         if dev.type == "cuda" and vram_gb > max_vram_gib:
             raise RuntimeError(
