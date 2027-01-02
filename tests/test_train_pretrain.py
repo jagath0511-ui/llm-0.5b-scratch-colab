@@ -441,3 +441,135 @@ def test_lr_scale_checkpoint_roundtrip(tmp_path: Path) -> None:
     assert records[0]["lr"] == pytest.approx(2.5e-4)
     latest_ckpt = torch.load(out_dir / "latest.pt", map_location="cpu", weights_only=False)
     assert latest_ckpt["lr_scale"] == pytest.approx(0.25)
+
+
+def test_pretrain_30m_v2_config_isolated_paths() -> None:
+    cfg = load_pretrain_settings(Path(__file__).resolve().parent.parent / "configs" / "pretrain_30m_v2.yaml")
+    assert cfg.data_dir == "data/shards_v2"
+    assert cfg.val_data_dir == "data/val_shards_v2"
+    assert cfg.output_dir == "checkpoints/runs_30m_v2"
+    assert cfg.drive_checkpoint_dir == "/content/drive/MyDrive/llm-0.5b-scratch/checkpoints_30m_v2"
+    assert cfg.metrics_path == "artifacts/metrics_30m_v2.jsonl"
+    assert cfg.use_fp16 is True
+    assert cfg.use_bf16 is False
+    assert cfg.milestone_steps == (1000,)
+
+
+def test_resume_refuses_mismatched_data_manifest_and_syncs_metrics(tmp_path: Path) -> None:
+    shard_dir_a = _write_synthetic_shards(tmp_path / "shards_a", n_tokens=512)
+    shard_dir_b = _write_synthetic_shards(tmp_path / "shards_b", n_tokens=512)
+    # Perturb shard_b manifest slightly so its SHA-256 differs.
+    manifest_b_path = shard_dir_b / "manifest.json"
+    manifest_b = json.loads(manifest_b_path.read_text(encoding="utf-8"))
+    manifest_b["tokenizer_sha256"] = "different_manifest_marker"
+    manifest_b_path.write_text(json.dumps(manifest_b, indent=2), encoding="utf-8")
+
+    out_dir = tmp_path / "ckpts"
+    drive_dir = tmp_path / "drive_ckpts"
+    drive_dir.mkdir()
+    metrics_path = tmp_path / "metrics_v2.jsonl"
+
+    mcfg = _tiny_model_config()
+    model = LlamaForCausalLM(mcfg)
+    pcfg = PretrainSettings(
+        seq_len=16,
+        micro_batch_size=2,
+        grad_accum_steps=1,
+        peak_lr=1e-3,
+        min_lr=1e-4,
+        warmup_steps=1,
+        max_steps=2,
+        use_fp16=False,
+        use_gradient_checkpointing=False,
+        chunked_ce_size=16,
+        eval_interval=100,
+        checkpoint_interval=2,
+        checkpoint_minutes=60,
+        max_full_checkpoints=1,
+        save_fp16_snapshot=False,
+        output_dir=str(out_dir),
+        drive_checkpoint_dir=str(drive_dir),
+        metrics_path=str(metrics_path),
+        seed=42,
+    )
+
+    with ShardDataset(shard_dir_a, seq_len=16, verify_checksum=False) as ds_a:
+        train_pretrain(model=model, dataset=ds_a, cfg=pcfg, device="cpu", tokenizer_sha256="tok")
+
+    latest_ckpt = out_dir / "latest.pt"
+    payload = torch.load(latest_ckpt, map_location="cpu", weights_only=False)
+    assert len(payload["data_manifest_sha256"]) == 64
+    assert (drive_dir / "metrics_v2.jsonl").is_file()
+
+    # Resuming with mismatched dataset manifest MUST raise ValueError.
+    with ShardDataset(shard_dir_b, seq_len=16, verify_checksum=False) as ds_b:
+        with pytest.raises(ValueError, match="Data manifest SHA-256 mismatch"):
+            train_pretrain(
+                model=LlamaForCausalLM(mcfg),
+                dataset=ds_b,
+                cfg=pcfg,
+                device="cpu",
+                resume_path=latest_ckpt,
+                max_steps_override=3,
+                tokenizer_sha256="tok",
+            )
+
+    # Resuming with matching dataset manifest succeeds.
+    with ShardDataset(shard_dir_a, seq_len=16, verify_checksum=False) as ds_a:
+        res = train_pretrain(
+            model=LlamaForCausalLM(mcfg),
+            dataset=ds_a,
+            cfg=pcfg,
+            device="cpu",
+            resume_path=latest_ckpt,
+            max_steps_override=3,
+            tokenizer_sha256="tok",
+        )
+    assert res["final_step"] == 3
+
+
+def test_milestone_checkpoint_preserved_and_copied_to_drive(tmp_path: Path) -> None:
+    shard_dir = _write_synthetic_shards(tmp_path / "shards", n_tokens=512)
+    out_dir = tmp_path / "ckpts"
+    drive_dir = tmp_path / "drive_ckpts"
+    drive_dir.mkdir()
+    metrics_path = tmp_path / "metrics_ms.jsonl"
+
+    mcfg = _tiny_model_config()
+    pcfg = PretrainSettings(
+        seq_len=16,
+        micro_batch_size=2,
+        grad_accum_steps=1,
+        peak_lr=1e-3,
+        min_lr=1e-4,
+        warmup_steps=1,
+        max_steps=4,
+        use_fp16=False,
+        use_gradient_checkpointing=False,
+        chunked_ce_size=16,
+        eval_interval=100,
+        checkpoint_interval=1,
+        checkpoint_minutes=60,
+        max_full_checkpoints=1,
+        save_fp16_snapshot=False,
+        milestone_steps=(2,),
+        output_dir=str(out_dir),
+        drive_checkpoint_dir=str(drive_dir),
+        metrics_path=str(metrics_path),
+        seed=42,
+    )
+
+    with ShardDataset(shard_dir, seq_len=16, verify_checksum=False) as ds:
+        res = train_pretrain(model=LlamaForCausalLM(mcfg), dataset=ds, cfg=pcfg, device="cpu", tokenizer_sha256="tok")
+
+    assert res["final_step"] == 4
+    # Rolling pruning kept only 1 ckpt_step_*.pt on both local & Drive...
+    assert [p.name for p in out_dir.glob("ckpt_step_*.pt")] == ["ckpt_step_000004.pt"]
+    assert [p.name for p in drive_dir.glob("ckpt_step_*.pt")] == ["ckpt_step_000004.pt"]
+    # ...while milestone_step_000002.pt survived on both local & Drive!
+    local_ms = out_dir / "milestone_step_000002.pt"
+    drive_ms = drive_dir / "milestone_step_000002.pt"
+    assert local_ms.is_file()
+    assert drive_ms.is_file()
+    assert torch.load(local_ms, map_location="cpu", weights_only=False)["step"] == 2
+    assert torch.load(drive_ms, map_location="cpu", weights_only=False)["step"] == 2

@@ -12,9 +12,13 @@ Implements:
 3. Automated diagnostics:
    - Parse/compile rate over `--num-syntax-samples` sampled completions per
      code language (`py`: ast.parse; `js`: node --check if available;
-     `c`: gcc -x c -fsyntax-only -; `cpp`: g++ -x c++ -fsyntax-only -).
-   - Repetition rate: fraction of generated samples containing any 8-token
-     n-gram occurring >= 3 times.
+     `c`: gcc -x c -fsyntax-only -; `cpp`: g++ -x c++ -fsyntax-only -),
+     separating token-limit-truncated completions (`stopped_at_eos == False`)
+     from natural EOS completions and classifying C/C++ missing-header errors
+     as `"unresolved"`. Also evaluates trimmed first complete function/block.
+   - Repetition metrics: `zlib` compression ratio, `repeated_line_share`
+     (fraction of non-empty lines appearing > 1 time), plus legacy 8-token
+     n-gram loop rate (`loop8`, occurring >= 3 times).
    - Exact-token copying check (when `--train-dir` is provided): checks every
      24-token slice from generated completions against training uint16 shards
      via vectorized 64-bit split-anchor hashing with exact 48-byte verification.
@@ -25,14 +29,19 @@ from __future__ import annotations
 import argparse
 import ast
 import datetime as dt
+import io
 import json
 import math
 import os
+import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
 import time
+import tokenize
+import zlib
 from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
@@ -184,23 +193,258 @@ def _detect_syntax_tools() -> dict[str, str | None]:
     }
 
 
+_MISSING_HEADER_LINE_RE = re.compile(
+    r"(?:"
+    r"fatal\s+error:[^\n]*(?:no\s+such\s+file\s+or\s+directory|file\s+not\s+found)"
+    r"|error:[^\n]*\.h(?:pp|xx|\+\+)?['\"]?\s*[:\-]?\s*(?:no\s+such\s+file\s+or\s+directory|file\s+not\s+found)"
+    r"|cannot\s+open\s+include\s+file:"
+    r")",
+    re.IGNORECASE,
+)
+
+_PY_CONTINUATION_KEYWORDS = frozenset({"elif", "else", "except", "finally"})
+
+
+def _is_missing_header_error(err_text: str) -> bool:
+    """Return True if a C/C++ compiler diagnostic indicates a missing #include header."""
+    if not err_text:
+        return False
+    if _MISSING_HEADER_LINE_RE.search(err_text):
+        return True
+    lowered = err_text.lower()
+    return (
+        "#include" in lowered
+        and ("no such file or directory" in lowered or "file not found" in lowered)
+    )
+
+
+def _trim_python_first_block(code: str) -> tuple[str, bool]:
+    """Trim Python code to the first complete top-level block when possible.
+
+    Uses `tokenize` so triple-quoted strings with column-0 text do not trigger
+    false splits. Falls back to checking a single-line first statement when no
+    INDENT/DEDENT block occurred.
+    """
+    if not code or not code.strip():
+        return code, False
+
+    lines = code.splitlines(keepends=True)
+    indent_depth = 0
+    saw_block = False
+    pending_dedent_line: int | None = None
+    block_end_line: int | None = None
+
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(code).readline):
+            t_type = tok.type
+            if pending_dedent_line is not None and t_type not in (
+                tokenize.NL,
+                tokenize.NEWLINE,
+                tokenize.COMMENT,
+                tokenize.DEDENT,
+            ):
+                if t_type == tokenize.NAME and tok.string in _PY_CONTINUATION_KEYWORDS:
+                    pending_dedent_line = None
+                elif t_type == tokenize.ENDMARKER:
+                    block_end_line = pending_dedent_line
+                    pending_dedent_line = None
+                    break
+                else:
+                    block_end_line = pending_dedent_line
+                    pending_dedent_line = None
+                    break
+
+            if t_type == tokenize.INDENT:
+                indent_depth += 1
+                saw_block = True
+            elif t_type == tokenize.DEDENT:
+                indent_depth = max(0, indent_depth - 1)
+                if saw_block and indent_depth == 0:
+                    pending_dedent_line = tok.start[0] - 1
+    except (tokenize.TokenError, IndentationError):
+        if pending_dedent_line is not None and block_end_line is None:
+            block_end_line = pending_dedent_line
+
+    if block_end_line is None and pending_dedent_line is not None:
+        block_end_line = pending_dedent_line
+
+    if block_end_line is not None and block_end_line > 0:
+        trimmed = "".join(lines[:block_end_line]).rstrip()
+        if trimmed and trimmed != code.rstrip():
+            return trimmed, True
+        return code, False
+
+    # Fallback for a complete single-line block (e.g. `def f(x): return x\ndef g(`)
+    if not saw_block and len(lines) > 1:
+        first_idx = 0
+        while first_idx < len(lines) and (
+            not lines[first_idx].strip() or lines[first_idx].lstrip().startswith("#")
+        ):
+            first_idx += 1
+        if first_idx < len(lines) - 1:
+            candidate = "".join(lines[: first_idx + 1]).rstrip()
+            tail = "".join(lines[first_idx + 1 :]).strip()
+            if candidate and tail:
+                try:
+                    ast.parse(candidate)
+                    return candidate, True
+                except (SyntaxError, ValueError):
+                    pass
+
+    return code, False
+
+
+def _trim_brace_first_block(code: str, lang: str) -> tuple[str, bool]:
+    """Trim C/C++/JS code to the end of its first balanced `{...}` block.
+
+    Preserves any leading declarations/headers (e.g. `#include <stdio.h>`)
+    and includes an immediately following `;` when present. Properly skips
+    comments, string/char literals, and (for JS) template literals including
+    `${...}` expressions.
+    """
+    if not code or not code.strip():
+        return code, False
+
+    n = len(code)
+    i = 0
+    in_line_comment = False
+    in_block_comment = False
+    quote_char: str | None = None
+    in_template = False
+    template_expr_depths: list[int] = []
+    saw_open = False
+    depth = 0
+    is_js = lang == "js"
+
+    while i < n:
+        ch = code[i]
+        nxt = code[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if quote_char is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote_char:
+                quote_char = None
+            i += 1
+            continue
+
+        if in_template:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "`":
+                in_template = False
+                i += 1
+                continue
+            if ch == "$" and nxt == "{":
+                template_expr_depths.append(1)
+                in_template = False
+                i += 2
+                continue
+            i += 1
+            continue
+
+        # Normal code state
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            quote_char = ch
+            i += 1
+            continue
+        if is_js and ch == "`":
+            in_template = True
+            i += 1
+            continue
+
+        if ch == "{":
+            if template_expr_depths:
+                template_expr_depths[-1] += 1
+            else:
+                saw_open = True
+                depth += 1
+        elif ch == "}":
+            if template_expr_depths:
+                template_expr_depths[-1] -= 1
+                if template_expr_depths[-1] == 0:
+                    template_expr_depths.pop()
+                    in_template = True
+            elif saw_open:
+                depth -= 1
+                if depth == 0:
+                    end_idx = i + 1
+                    j = end_idx
+                    while j < n and code[j] in (" ", "\t"):
+                        j += 1
+                    if j < n and code[j] == ";":
+                        end_idx = j + 1
+                    trimmed = code[:end_idx].rstrip()
+                    if code[end_idx:].strip():
+                        return trimmed, True
+                    return code, False
+        i += 1
+
+    return code, False
+
+
+def trim_to_first_complete_block(lang: str, code: str) -> tuple[str, bool]:
+    """Trim generated code to its first complete function/block when possible."""
+    if lang == "py":
+        return _trim_python_first_block(code)
+    if lang in ("c", "cpp", "js"):
+        return _trim_brace_first_block(code, lang)
+    return code, False
+
+
+def _status_to_passed(status: str) -> bool | None:
+    if status == "passed":
+        return True
+    if status == "syntax_error":
+        return False
+    return None
+
+
 def _check_syntax(
     lang: str,
     code: str,
     tools: Mapping[str, str | None],
     timeout_s: float = 10.0,
-) -> tuple[bool | None, str | None]:
-    """Return (passed, error_message). Returns (None, reason) if tool is unavailable."""
+) -> tuple[str, str | None]:
+    """Return (status, error_message).
+
+    Status is one of: `"passed"`, `"syntax_error"`, `"unresolved"`, or
+    `"tool_unavailable"`.
+    """
     if lang == "py":
         try:
             ast.parse(code)
-            return True, None
+            return "passed", None
         except (SyntaxError, ValueError) as exc:
-            return False, f"{type(exc).__name__}: {exc}"
+            return "syntax_error", f"{type(exc).__name__}: {exc}"
 
     tool_path = tools.get(lang)
     if not tool_path:
-        return None, f"tool_unavailable:{lang}"
+        return "tool_unavailable", f"tool_unavailable:{lang}"
 
     if lang == "js":
         tmp_path: Path | None = None
@@ -217,13 +461,13 @@ def _check_syntax(
                 timeout=timeout_s,
             )
             if proc.returncode == 0:
-                return True, None
+                return "passed", None
             err = (proc.stderr or proc.stdout or f"exit_code={proc.returncode}").strip()
-            return False, err[:500]
+            return "syntax_error", err[:500]
         except subprocess.TimeoutExpired:
-            return False, f"timeout_after_{timeout_s}s"
+            return "syntax_error", f"timeout_after_{timeout_s}s"
         except OSError as exc:
-            return False, f"os_error: {exc}"
+            return "syntax_error", f"os_error: {exc}"
         finally:
             if tmp_path is not None:
                 try:
@@ -242,15 +486,17 @@ def _check_syntax(
                 timeout=timeout_s,
             )
             if proc.returncode == 0:
-                return True, None
+                return "passed", None
             err = (proc.stderr or proc.stdout or f"exit_code={proc.returncode}").strip()
-            return False, err[:500]
+            if _is_missing_header_error(err):
+                return "unresolved", err[:500]
+            return "syntax_error", err[:500]
         except subprocess.TimeoutExpired:
-            return False, f"timeout_after_{timeout_s}s"
+            return "syntax_error", f"timeout_after_{timeout_s}s"
         except OSError as exc:
-            return False, f"os_error: {exc}"
+            return "syntax_error", f"os_error: {exc}"
 
-    return None, f"unsupported_lang:{lang}"
+    return "tool_unavailable", f"unsupported_lang:{lang}"
 
 
 # ---------------------------------------------------------------------------
@@ -515,6 +761,22 @@ def generate_batch_same_prefix(
 # 3. Repetition & Exact 24-Token Copying Diagnostics
 # ---------------------------------------------------------------------------
 
+def compute_compression_ratio(text: str) -> float:
+    """Compute zlib compression ratio: len(zlib.compress(raw)) / max(len(raw), 1)."""
+    raw = text.encode("utf-8")
+    return len(zlib.compress(raw)) / max(len(raw), 1)
+
+
+def compute_repeated_line_share(text: str) -> float:
+    """Return fraction of non-empty lines appearing more than once."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return 0.0
+    counts = Counter(lines)
+    repeated_occurrences = sum(c for c in counts.values() if c > 1)
+    return repeated_occurrences / len(lines)
+
+
 def has_ngram_loop(
     token_ids: Sequence[int],
     n: int = REPETITION_NGRAM,
@@ -535,10 +797,99 @@ def has_ngram_loop(
 def summarize_repetition(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     total = len(records)
     repeated = sum(1 for r in records if r.get("has_repetition_loop", False))
+    non_empty_comp = [
+        float(r["compression_ratio"])
+        for r in records
+        if r.get("compression_ratio") is not None and r.get("raw_completion", "") != ""
+    ]
+    line_shares = [
+        float(r["repeated_line_share"])
+        for r in records
+        if r.get("repeated_line_share") is not None
+    ]
     return {
         "total_samples": total,
+        "non_empty_samples": len(non_empty_comp),
+        "mean_compression_ratio": (
+            sum(non_empty_comp) / len(non_empty_comp) if non_empty_comp else None
+        ),
+        "median_compression_ratio": (
+            statistics.median(non_empty_comp) if non_empty_comp else None
+        ),
+        "mean_repeated_line_share": (
+            sum(line_shares) / len(line_shares) if line_shares else None
+        ),
+        # Backward-compatible legacy 8-gram loop keys
         "repeated_samples": repeated,
         "repetition_rate": (repeated / total) if total else None,
+    }
+
+
+def summarize_syntax_results(lang_samples: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate raw, EOS-only, trimmed, and unresolved-header syntax statistics."""
+    n_total = len(lang_samples)
+    eos_samples = [s for s in lang_samples if s.get("stopped_at_eos")]
+    n_eos = len(eos_samples)
+    n_truncated = n_total - n_eos
+
+    n_passed = sum(1 for s in lang_samples if s.get("syntax_status") == "passed")
+    n_syntax_errors = sum(1 for s in lang_samples if s.get("syntax_status") == "syntax_error")
+    n_unresolved = sum(1 for s in lang_samples if s.get("syntax_status") == "unresolved")
+    n_checked_all = n_passed + n_syntax_errors
+    parse_rate_all = (n_passed / n_checked_all) if n_checked_all else None
+
+    eos_passed = sum(1 for s in eos_samples if s.get("syntax_status") == "passed")
+    eos_errors = sum(1 for s in eos_samples if s.get("syntax_status") == "syntax_error")
+    eos_unresolved = sum(1 for s in eos_samples if s.get("syntax_status") == "unresolved")
+    n_checked_eos = eos_passed + eos_errors
+    parse_rate_eos_only = (eos_passed / n_checked_eos) if n_checked_eos else None
+
+    n_trimmed = sum(1 for s in lang_samples if s.get("was_trimmed"))
+    trimmed_passed = sum(1 for s in lang_samples if s.get("trimmed_syntax_status") == "passed")
+    trimmed_errors = sum(
+        1 for s in lang_samples if s.get("trimmed_syntax_status") == "syntax_error"
+    )
+    trimmed_unresolved = sum(
+        1 for s in lang_samples if s.get("trimmed_syntax_status") == "unresolved"
+    )
+    n_checked_trimmed = trimmed_passed + trimmed_errors
+    parse_rate_trimmed = (trimmed_passed / n_checked_trimmed) if n_checked_trimmed else None
+
+    rep_summary = summarize_repetition(lang_samples)
+    avg_tokens = (
+        sum(s.get("num_new_tokens", 0) for s in lang_samples) / n_total if n_total else 0.0
+    )
+
+    return {
+        "num_samples": n_total,
+        "num_checked": n_checked_all,
+        "num_checked_all": n_checked_all,
+        "num_passed": n_passed,
+        "num_syntax_errors": n_syntax_errors,
+        "num_unresolved_headers": n_unresolved,
+        # Do NOT count token-limit-truncated samples against `parse_rate`.
+        "parse_rate": parse_rate_eos_only,
+        "parse_rate_all": parse_rate_all,
+        "num_checked_eos": n_checked_eos,
+        "eos_num_passed": eos_passed,
+        "eos_num_syntax_errors": eos_errors,
+        "eos_num_unresolved_headers": eos_unresolved,
+        "parse_rate_eos_only": parse_rate_eos_only,
+        "num_trimmed": n_trimmed,
+        "num_checked_trimmed": n_checked_trimmed,
+        "trimmed_num_passed": trimmed_passed,
+        "trimmed_num_syntax_errors": trimmed_errors,
+        "trimmed_num_unresolved_headers": trimmed_unresolved,
+        "parse_rate_trimmed": parse_rate_trimmed,
+        "num_stopped_at_eos": n_eos,
+        "eos_rate": (n_eos / n_total) if n_total else None,
+        "num_truncated": n_truncated,
+        "truncation_rate": (n_truncated / n_total) if n_total else None,
+        "avg_new_tokens": round(avg_tokens, 2),
+        "mean_compression_ratio": rep_summary["mean_compression_ratio"],
+        "mean_repeated_line_share": rep_summary["mean_repeated_line_share"],
+        "repeated_samples": rep_summary["repeated_samples"],
+        "repetition_rate": rep_summary["repetition_rate"],
     }
 
 
@@ -796,8 +1147,10 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Step 6 base-model evaluation: full per-domain validation loss/perplexity, "
-            "raw completion sampling (greedy + sampled), syntax parse/compile rates, "
-            "8-token repetition rate, and optional 24-token exact training copy check."
+            "raw completion sampling (greedy + sampled), syntax parse/compile rates "
+            "(EOS-only, trimmed, and all; unresolved headers separated), "
+            "repetition diagnostics (zlib compression ratio, repeated line share, legacy loop8), "
+            "and optional 24-token exact training copy check."
         )
     )
     parser.add_argument(
@@ -868,6 +1221,18 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _fmt_pct(value: float | None, width: int = 5) -> str:
+    if value is None:
+        return f"{'N/A':>{width + 1}s}"
+    return f"{value * 100:{width}.1f}%"
+
+
+def _fmt_float(value: float | None, decimals: int = 3) -> str:
+    if value is None:
+        return "N/A"
+    return f"{value:.{decimals}f}"
+
+
 def _print_summary(report: Mapping[str, Any], output_json: Path) -> None:
     meta = report["metadata"]
     val = report["validation"]
@@ -896,21 +1261,34 @@ def _print_summary(report: Mapping[str, Any], output_json: Path) -> None:
         st = report["syntax_eval"][lang]
         if st["tool_available"]:
             print(
-                f"  {lang:<4s} {st['num_passed']:>3d}/{st['num_checked']:<3d} "
-                f"({st['parse_rate'] * 100:5.1f}%)  eos={st['eos_rate'] * 100:5.1f}%  "
-                f"rep={st['repetition_rate'] * 100:5.1f}%"
+                f"  {lang:<4s} "
+                f"eos={st['eos_num_passed']:>2d}/{st['num_checked_eos']:<2d} ({_fmt_pct(st['parse_rate_eos_only'])})  "
+                f"trim={st['trimmed_num_passed']:>2d}/{st['num_checked_trimmed']:<2d} ({_fmt_pct(st['parse_rate_trimmed'])})  "
+                f"all={st['num_passed']:>2d}/{st['num_checked_all']:<2d} ({_fmt_pct(st['parse_rate_all'])})  "
+                f"trunc={st['num_truncated']} ({_fmt_pct(st['truncation_rate'])})  "
+                f"unres={st['num_unresolved_headers']}  "
+                f"zlib={_fmt_float(st['mean_compression_ratio'])}  "
+                f"dup_lines={_fmt_pct(st['mean_repeated_line_share'])}  "
+                f"[loop8={_fmt_pct(st['repetition_rate'])}]"
             )
         else:
             print(
-                f"  {lang:<4s} N/A (tool missing)  eos={st['eos_rate'] * 100:5.1f}%  "
-                f"rep={st['repetition_rate'] * 100:5.1f}%"
+                f"  {lang:<4s} N/A (tool missing)  "
+                f"eos={_fmt_pct(st['eos_rate'])}  "
+                f"trunc={st['num_truncated']} ({_fmt_pct(st['truncation_rate'])})  "
+                f"zlib={_fmt_float(st['mean_compression_ratio'])}  "
+                f"dup_lines={_fmt_pct(st['mean_repeated_line_share'])}  "
+                f"[loop8={_fmt_pct(st['repetition_rate'])}]"
             )
     print("-" * 72)
     rep_all = report["repetition_diagnostics"]["overall"]
-    rep_pct = (rep_all["repetition_rate"] * 100.0) if rep_all["repetition_rate"] is not None else 0.0
     print(
-        f"Repetition (8-gram >=3x): overall {rep_all['repeated_samples']}/{rep_all['total_samples']} "
-        f"({rep_pct:.1f}%)"
+        f"Repetition Diagnostics: "
+        f"zlib_ratio mean={_fmt_float(rep_all['mean_compression_ratio'])} "
+        f"(median={_fmt_float(rep_all['median_compression_ratio'])}) | "
+        f"repeated_line_share={_fmt_pct(rep_all['mean_repeated_line_share'])} | "
+        f"[legacy loop8>=3x: {rep_all['repeated_samples']}/{rep_all['total_samples']} "
+        f"({_fmt_pct(rep_all['repetition_rate'])})]"
     )
     copy_diag = report["copying_diagnostics"]
     if copy_diag.get("checked"):
@@ -1017,6 +1395,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             s_raw = tokenizer.decode(sampled_out["generated_ids"], skip_special_tokens=False)
             g_rep = has_ngram_loop(greedy_out["generated_ids"])
             s_rep = has_ngram_loop(sampled_out["generated_ids"])
+            g_comp = compute_compression_ratio(g_raw)
+            s_comp = compute_compression_ratio(s_raw)
+            g_dup_lines = compute_repeated_line_share(g_raw)
+            s_dup_lines = compute_repeated_line_share(s_raw)
 
             g_rec = {
                 "group": "fixed_greedy",
@@ -1030,6 +1412,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "num_new_tokens": greedy_out["num_new_tokens"],
                 "stopped_at_eos": greedy_out["stopped_at_eos"],
                 "has_repetition_loop": g_rep,
+                "compression_ratio": g_comp,
+                "repeated_line_share": g_dup_lines,
                 "raw_completion": g_raw,
                 "raw_full_text": prompt + g_raw,
             }
@@ -1045,6 +1429,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "num_new_tokens": sampled_out["num_new_tokens"],
                 "stopped_at_eos": sampled_out["stopped_at_eos"],
                 "has_repetition_loop": s_rep,
+                "compression_ratio": s_comp,
+                "repeated_line_share": s_dup_lines,
                 "raw_completion": s_raw,
                 "raw_full_text": prompt + s_raw,
             }
@@ -1111,8 +1497,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                         out["generated_ids"], skip_special_tokens=True
                     )
                     full_code = prompt + clean_completion
-                    passed, err = _check_syntax(lang, full_code, tools)
+                    raw_status, raw_err = _check_syntax(lang, full_code, tools)
+                    trimmed_code, was_trimmed = trim_to_first_complete_block(lang, full_code)
+                    if was_trimmed:
+                        trimmed_status, trimmed_err = _check_syntax(lang, trimmed_code, tools)
+                    else:
+                        trimmed_status, trimmed_err = raw_status, raw_err
                     rep_loop = has_ngram_loop(out["generated_ids"])
+                    comp_ratio = compute_compression_ratio(raw_completion)
+                    dup_line_share = compute_repeated_line_share(raw_completion)
 
                     rec = {
                         "group": "syntax_samples",
@@ -1125,8 +1518,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "num_new_tokens": out["num_new_tokens"],
                         "stopped_at_eos": out["stopped_at_eos"],
                         "has_repetition_loop": rep_loop,
-                        "syntax_passed": passed,
-                        "syntax_error": err,
+                        "compression_ratio": comp_ratio,
+                        "repeated_line_share": dup_line_share,
+                        "syntax_status": raw_status,
+                        "syntax_passed": _status_to_passed(raw_status),
+                        "syntax_error": raw_err,
+                        "was_trimmed": was_trimmed,
+                        "trimmed_syntax_status": trimmed_status,
+                        "trimmed_syntax_passed": _status_to_passed(trimmed_status),
+                        "trimmed_syntax_error": trimmed_err,
+                        "trimmed_code": trimmed_code if was_trimmed else None,
                         "raw_completion": raw_completion,
                         "raw_full_text": prompt + raw_completion,
                     }
@@ -1137,28 +1538,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 remaining -= cur_n
                 chunk_idx += 1
 
-        n_total = len(lang_samples)
-        checked = [s for s in lang_samples if s["syntax_passed"] is not None]
-        n_checked = len(checked)
-        n_passed = sum(1 for s in checked if s["syntax_passed"] is True)
-        n_eos = sum(1 for s in lang_samples if s["stopped_at_eos"])
-        n_rep = sum(1 for s in lang_samples if s["has_repetition_loop"])
-        avg_tokens = (
-            sum(s["num_new_tokens"] for s in lang_samples) / n_total if n_total else 0.0
-        )
-
+        lang_summary = summarize_syntax_results(lang_samples)
         syntax_eval[lang] = {
             "tool": tool,
             "tool_available": tool_available,
-            "num_samples": n_total,
-            "num_checked": n_checked,
-            "num_passed": n_passed,
-            "parse_rate": (n_passed / n_checked) if n_checked else None,
-            "num_stopped_at_eos": n_eos,
-            "eos_rate": (n_eos / n_total) if n_total else None,
-            "avg_new_tokens": round(avg_tokens, 2),
-            "repeated_samples": n_rep,
-            "repetition_rate": (n_rep / n_total) if n_total else None,
+            **lang_summary,
             "samples": [
                 {k: v for k, v in s.items() if k not in ("group", "domain", "tag_id")}
                 for s in lang_samples

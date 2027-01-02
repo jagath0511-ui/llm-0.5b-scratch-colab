@@ -13,6 +13,7 @@ import ast
 import hashlib
 import json
 import os
+import pickle
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -108,6 +109,234 @@ DEFAULT_STEM_POSITIVE_SIGNALS: tuple[str, ...] = (
     "O(",
 )
 
+# Split Data v2 positive signals: bare '=' and '$' removed for math.
+MATH_POSITIVE_SIGNALS: tuple[str, ...] = (
+    r"\frac",
+    r"\int",
+    r"\sum",
+    r"\prod",
+    r"\sqrt",
+    r"\lim",
+    r"\partial",
+    r"\nabla",
+    r"\infty",
+    r"\approx",
+    r"\neq",
+    r"\leq",
+    r"\geq",
+    r"\pm",
+    r"\cdot",
+    r"\times",
+    r"\alpha",
+    r"\beta",
+    r"\gamma",
+    r"\theta",
+    r"\lambda",
+    r"\sigma",
+    r"\pi",
+    r"\vec",
+    r"\mathbf",
+    r"\mathbb",
+    r"\begin{",
+    r"\end{",
+    r"\left",
+    r"\right",
+    r"\boxed",
+    r"\binom",
+    r"\log",
+    r"\sin",
+    r"\cos",
+    r"\tan",
+    r"\exp",
+    "∑",
+    "∫",
+    "∂",
+    "∇",
+    "√",
+    "≠",
+    "≤",
+    "≥",
+    "±",
+    "∞",
+    "theorem",
+    "lemma",
+    "corollary",
+    "proposition",
+    "proof",
+    "derivation",
+    "equation",
+    "inequality",
+    "polynomial",
+    "matrix",
+    "matrices",
+    "eigenvalue",
+    "eigenvector",
+    "vector",
+    "derivative",
+    "integral",
+    "gradient",
+    "probability",
+    "variance",
+    "distribution",
+    "hypothesis",
+    "algorithm",
+    "complexity",
+    "convergence",
+    "series",
+    "function",
+    "manifold",
+    "topology",
+    "algebra",
+    "calculus",
+    "geometry",
+    "combinatorics",
+    "modulo",
+    "prime",
+    "factorial",
+    "O(",
+)
+
+SCIENCE_POSITIVE_SIGNALS: tuple[str, ...] = (
+    "atom",
+    "atomic",
+    "molecule",
+    "molecular",
+    "electron",
+    "proton",
+    "neutron",
+    "photon",
+    "quantum",
+    "wavefunction",
+    "orbital",
+    "nucleus",
+    "isotope",
+    "ion",
+    "ionic",
+    "covalent",
+    "bond",
+    "bonding",
+    "reaction",
+    "catalyst",
+    "catalysis",
+    "equilibrium",
+    "entropy",
+    "enthalpy",
+    "thermodynamics",
+    "kinetics",
+    "velocity",
+    "acceleration",
+    "force",
+    "momentum",
+    "energy",
+    "potential",
+    "kinetic",
+    "mass",
+    "density",
+    "pressure",
+    "temperature",
+    "gravity",
+    "gravitational",
+    "electromagnetic",
+    "magnetic",
+    "electric",
+    "voltage",
+    "current",
+    "frequency",
+    "wavelength",
+    "optics",
+    "refraction",
+    "diffraction",
+    "interference",
+    "relativity",
+    "fluid",
+    "viscosity",
+    "stress",
+    "strain",
+    "crystal",
+    "crystalline",
+    "lattice",
+    "semiconductor",
+    "alloy",
+    "polymer",
+    "material",
+    "composite",
+    "ceramic",
+    "oxidation",
+    "reduction",
+    "acid",
+    "base",
+    "molar",
+    "stoichiometry",
+    "solution",
+    "solvent",
+    "solute",
+    "synthesis",
+    "cell",
+    "cellular",
+    "membrane",
+    "organelle",
+    "mitochondria",
+    "ribosome",
+    "protein",
+    "enzyme",
+    "amino",
+    "dna",
+    "rna",
+    "gene",
+    "genetic",
+    "genome",
+    "chromosome",
+    "transcription",
+    "translation",
+    "mutation",
+    "allele",
+    "phenotype",
+    "genotype",
+    "metabolism",
+    "atp",
+    "photosynthesis",
+    "respiration",
+    "hormone",
+    "neuron",
+    "synapse",
+    "receptor",
+    "antibody",
+    "antigen",
+    "immune",
+    "bacteria",
+    "virus",
+    "organism",
+    "species",
+    "evolution",
+    "ecosystem",
+    "ecology",
+    "tissue",
+    "diffusion",
+    "osmosis",
+    "equation",
+    "derivation",
+    "hypothesis",
+    "experiment",
+    "experimental",
+    "measurement",
+    "spectrum",
+    "spectroscopy",
+    "concentration",
+    "theorem",
+    "matrix",
+    "derivative",
+    "integral",
+    "probability",
+    "butterfly",
+    "larva",
+    "habitat",
+    "milkweed",
+    "migration",
+)
+
+DEFAULT_MATH_MIN_HITS: int = 3
+DEFAULT_COSMOPEDIA_MIN_DISTINCT_SCIENCE_TERMS: int = 5
+
 _LOCKFILE_NAMES: frozenset[str] = frozenset(
     {
         "package-lock.json",
@@ -134,7 +363,7 @@ _VENDORED_PATH_PARTS: tuple[str, ...] = (
 )
 
 _AUTOGEN_FILENAME_RE = re.compile(
-    r"(_pb2\.py|\.pb\.(h|cc|cpp)|\.generated\.\w+|\.g\.(py|js|cpp|h))$",
+    r"(^(?:moc|ui|qrc)_|_pb2\.py$|\.pb\.(h|cc|cpp)$|\.generated\.\w+$|\.g\.(py|js|cpp|h)$)",
     re.IGNORECASE,
 )
 
@@ -152,8 +381,21 @@ _AUTOGEN_HEADER_RE = re.compile(
     r"|protoc-gen-"
     r"|this\s+file\s+was\s+automatically\s+generated"
     r"|code\s+generated\s+by"
+    r"|qt\s+meta\s+object\s+compiler"
+    r"|meta\s+object\s+compiler"
+    r"|form\s+generated\s+from\s+reading\s+ui\s+file"
+    r"|resource\s+object\s+code"
+    r"|generated\s+by\s+(?:uic|rcc|moc)\b"
+    r"|//\s*\{\{AFX"
+    r"|^\s*#\s*(?:ifndef|define)\s+(?:moc|ui|qrc)_[A-Za-z0-9_]+"
     r")",
-    re.IGNORECASE,
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_AFX_BLOCK_RE = re.compile(r"//\s*\{\{AFX", re.IGNORECASE)
+
+_CPP_HEADER_HINT_RE = re.compile(
+    r"(\bclass\s+[A-Za-z_]\w*\b|\bnamespace\b|\btemplate\s*<|\bstd::|\bpublic\s*:)"
 )
 
 _LOCKFILE_CONTENT_RE = re.compile(
@@ -332,9 +574,45 @@ NEGATIVE_BLOCKLIST: dict[str, re.Pattern[str]] = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Dataclasses & Config Loading
-# ---------------------------------------------------------------------------
+# Boilerplate check for code excludes "all rights reserved" (handled by license stripper)
+_CODE_BOILERPLATE_RE = re.compile(
+    r"\b("
+    r"accept\s+all\s+cookies|we\s+use\s+cookies|cookie\s+policy|"
+    r"cookie\s+settings|manage\s+cookie\s+preferences|"
+    r"privacy\s+policy|terms\s+of\s+service|terms\s+and\s+conditions|"
+    r"subscribe\s+to\s+our\s+newsletter|"
+    r"sign\s+up\s+for\s+our\s+newsletter|skip\s+to\s+main\s+content|"
+    r"toggle\s+navigation|navigation\s+menu"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_BIOLOGY_CONTEXT_RE = re.compile(
+    r"\b("
+    r"butterfl(?:y|ies)|danaus|plexippus|caterpillar|larv(?:a|ae)|pupa|"
+    r"chrysalis|milkweed|migration|migratory|lepidoptera|insect|pollinat(?:e|ion|or)|"
+    r"species|habitat|ecosystem|ecology|gene|genome|biology|biological|"
+    r"organism|metamorphosis|wing(?:s|span)?|population"
+    r")\b",
+    re.IGNORECASE,
+)
+
+MATH_NEGATIVE_BLOCKLIST: dict[str, re.Pattern[str]] = dict(NEGATIVE_BLOCKLIST)
+SCIENCE_NEGATIVE_BLOCKLIST: dict[str, re.Pattern[str]] = {
+    **NEGATIVE_BLOCKLIST,
+    "rejected_history": re.compile(
+        r"\b("
+        r"dynast(?:y|ies)|emperor|monarchy|medieval|renaissance|"
+        r"world\s+war\s+(?:i|ii|1|2)|civil\s+war|pharaoh|feudalism|"
+        r"ottoman\s+empire|roman\s+empire|ming\s+dynasty|tudor|napoleon|"
+        r"julius\s+caesar|shogun|treaty\s+of\s+[a-z]+|colonial\s+era|"
+        r"ancient\s+(?:greece|rome|egypt|mesopotamia)|battle\s+of\s+[a-z]+|"
+        r"\d+(?:st|nd|rd|th)\s+century\s+(?:bce?|ce|ad)|bronze\s+age|"
+        r"historians?|historical\s+(?:era|event|period)|archaeolog(?:y|ical)"
+        r")\b",
+        re.IGNORECASE,
+    ),
+}
 
 @dataclass(frozen=True)
 class FilterConfig:
@@ -507,10 +785,99 @@ def _line_length_stats(text: str) -> tuple[int, float]:
     return max(lengths), sum(lengths) / len(lengths)
 
 
-def _resolve_code_domain(domain: str, filename: str | None) -> str:
+def detect_header_language(stripped_code: str) -> str:
+    """Route a .h header file to 'cpp' or 'c' based on stripped code tokens."""
+    if _CPP_HEADER_HINT_RE.search(stripped_code):
+        return "cpp"
+    return "c"
+
+
+def strip_leading_license_comments(text: str) -> str:
+    """Strip leading /* ... */ or consecutive # / // license comment blocks.
+
+    Only strips a block when it mentions license/copyright/all rights reserved/SPDX.
+    """
+    if not text:
+        return text
+
+    n = len(text)
+    pos = 0
+
+    # Preserve an optional leading shebang line while scanning beneath it.
+    shebang = ""
+    if text.startswith("#!"):
+        nl = text.find("\n")
+        if nl == -1:
+            return text
+        shebang = text[: nl + 1]
+        pos = nl + 1
+
+    stripped_any = False
+    while pos < n:
+        # Advance past blank lines before checking the next candidate comment block.
+        ws_pos = pos
+        while ws_pos < n and text[ws_pos] in " \t\r\n":
+            ws_pos += 1
+        if ws_pos >= n:
+            if stripped_any:
+                pos = n
+            break
+
+        # Case 1: Leading /* ... */ block comment.
+        if text.startswith("/*", ws_pos):
+            end_idx = text.find("*/", ws_pos + 2)
+            if end_idx == -1:
+                break
+            block = text[ws_pos : end_idx + 2]
+            if not _LICENSE_KEYWORD_RE.search(block):
+                break
+            pos = end_idx + 2
+            while pos < n and text[pos] in " \t\r\n":
+                pos += 1
+            stripped_any = True
+            continue
+
+        # Case 2: Consecutive // or # comment lines.
+        if text.startswith("//", ws_pos) or text.startswith("#", ws_pos):
+            prefix = "//" if text.startswith("//", ws_pos) else "#"
+            scan = ws_pos
+            while scan < n:
+                nl = text.find("\n", scan)
+                line_end = n if nl == -1 else nl
+                line = text[scan:line_end]
+                lstrip = line.lstrip(" \t")
+                if lstrip.startswith(prefix):
+                    scan = n if nl == -1 else nl + 1
+                    continue
+                break
+            block = text[ws_pos:scan]
+            if not _LICENSE_KEYWORD_RE.search(block):
+                break
+            pos = scan
+            while pos < n and text[pos] in " \t\r\n":
+                pos += 1
+            stripped_any = True
+            continue
+
+        break
+
+    if not stripped_any:
+        return text
+    return shebang + text[pos:]
+
+
+def _resolve_code_domain(
+    domain: str,
+    filename: str | None,
+    stripped_code: str | None = None,
+) -> str:
     norm = domain.lower().strip()
     if filename:
         ext = Path(filename).suffix.lower()
+        if ext == ".h":
+            if stripped_code is not None:
+                return detect_header_language(stripped_code)
+            return "c"
         if ext in EXTENSION_TO_DOMAIN:
             return EXTENSION_TO_DOMAIN[ext]
     if norm in ("py", "python"):
@@ -729,6 +1096,19 @@ def filter_code_document(
         if fname_err is not None:
             return FilterResult(False, fname_err, resolved_domain, 0.0, {"filename": filename})
 
+    # Check autogen banners on the raw header before stripping license comments
+    # (in case a copyright line shares or precedes an autogen marker), and also
+    # reject //{{AFX blocks anywhere in the file.
+    raw_header = "\n".join(text.splitlines()[:12])
+    if _AUTOGEN_HEADER_RE.search(raw_header) or _AFX_BLOCK_RE.search(text):
+        return FilterResult(False, "rejected_autogenerated", resolved_domain, 0.0, {"filename": filename})
+
+    # Strip leading license comment blocks before bounds, filtering, and dedup.
+    cleaned_text = strip_leading_license_comments(text)
+    if cleaned_text != text and not cleaned_text.strip():
+        return FilterResult(False, "rejected_license_only", resolved_domain, 0.0, {"char_length": 0})
+    text = cleaned_text
+
     bounds_err, details = _check_common_bounds(text, cfg)
     if bounds_err is not None:
         return FilterResult(False, bounds_err, resolved_domain, 0.0, details)
@@ -748,8 +1128,8 @@ def filter_code_document(
     if _AUTOGEN_HEADER_RE.search(header):
         return FilterResult(False, "rejected_autogenerated", resolved_domain, 0.0, details)
 
-    # Zero-tolerance boilerplate web garbage even if mislabeled as code
-    boilerplate_match = NEGATIVE_BLOCKLIST["rejected_boilerplate"].search(text)
+    # Code only runs boilerplate/autogenerated checks (never topic/web blocklist).
+    boilerplate_match = _CODE_BOILERPLATE_RE.search(text)
     if boilerplate_match:
         details["matched_term"] = boilerplate_match.group(0)
         return FilterResult(False, "rejected_boilerplate", resolved_domain, 0.0, details)
@@ -781,6 +1161,8 @@ def filter_code_document(
         balanced, balance_detail, stripped = check_delimiter_balance(
             text, allow_backtick=allow_backtick
         )
+        if filename is not None and Path(filename).suffix.lower() == ".h":
+            resolved_domain = detect_header_language(stripped)
         if not balanced:
             details["balance_error"] = balance_detail
             return FilterResult(False, "rejected_unbalanced_delimiters", resolved_domain, 0.0, details)
@@ -831,9 +1213,27 @@ def count_stem_signals(
     return total_hits, matched
 
 
-def check_negative_blocklist(text: str) -> tuple[str | None, str | None]:
-    """Return (reason_code, matched_phrase) on zero-tolerance blocklist hit."""
-    for reason_code, pattern in NEGATIVE_BLOCKLIST.items():
+def check_negative_blocklist(
+    text: str,
+    domain: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return (reason_code, matched_phrase) on zero-tolerance blocklist hit.
+
+    Splits math vs science cleanly and exempts 'monarch' in biology context.
+    """
+    norm = (domain or "").lower().strip()
+    is_science = norm in ("science", "sci", "cosmopedia_sci", "cosmopedia", "biology", "physics", "chemistry")
+    blocklist = SCIENCE_NEGATIVE_BLOCKLIST if is_science else MATH_NEGATIVE_BLOCKLIST
+    has_bio_ctx = bool(_BIOLOGY_CONTEXT_RE.search(text))
+
+    for reason_code, pattern in blocklist.items():
+        if reason_code == "rejected_history" and has_bio_ctx:
+            for match in pattern.finditer(text):
+                phrase = match.group(0)
+                if phrase.lower() in ("monarch", "monarchs"):
+                    continue
+                return reason_code, phrase
+            continue
         match = pattern.search(text)
         if match:
             return reason_code, match.group(0)
@@ -844,11 +1244,17 @@ def filter_stem_text_document(
     text: str,
     domain: str,
     config: FilterConfig | None = None,
-    signals: Sequence[str] = DEFAULT_STEM_POSITIVE_SIGNALS,
+    signals: Sequence[str] | None = None,
+    *,
+    min_hits: int | None = None,
+    min_distinct_signals: int | None = None,
+    apply_negative_blocklist: bool = True,
 ) -> FilterResult:
-    """Apply zero-tolerance negative blocklist and STEM density gate."""
+    """Apply zero-tolerance negative blocklist and split math/science density gate."""
     cfg = config or FilterConfig()
-    norm_domain = "math" if domain.lower() == "math" else "science"
+    raw_domain = domain.lower().strip()
+    is_cosmopedia = raw_domain in ("cosmopedia_sci", "cosmopedia")
+    norm_domain = "math" if raw_domain == "math" else "science"
 
     bounds_err, details = _check_common_bounds(text, cfg)
     if bounds_err is not None:
@@ -862,24 +1268,43 @@ def filter_stem_text_document(
             details["url_line_ratio"] = round(url_lines / len(lines), 3)
             return FilterResult(False, "rejected_boilerplate", norm_domain, 0.0, details)
 
-    # Strict zero-tolerance negative blocklist
-    neg_reason, matched_phrase = check_negative_blocklist(text)
-    if neg_reason is not None:
-        details["matched_term"] = matched_phrase
-        return FilterResult(False, neg_reason, norm_domain, 0.0, details)
+    # Strict zero-tolerance negative blocklist (split math vs science, monarch bio exemption)
+    if apply_negative_blocklist:
+        neg_reason, matched_phrase = check_negative_blocklist(text, domain=raw_domain)
+        if neg_reason is not None:
+            details["matched_term"] = matched_phrase
+            return FilterResult(False, neg_reason, norm_domain, 0.0, details)
 
-    # Positive STEM notation/keyword density check
-    hit_count, matched_signals = count_stem_signals(text, signals)
+    # Positive STEM notation/keyword check (split math vs science defaults)
+    if signals is not None:
+        active_signals = signals
+    elif norm_domain == "math":
+        active_signals = MATH_POSITIVE_SIGNALS
+    elif is_cosmopedia:
+        active_signals = SCIENCE_POSITIVE_SIGNALS
+    else:
+        active_signals = DEFAULT_STEM_POSITIVE_SIGNALS
+
+    hit_count, matched_signals = count_stem_signals(text, active_signals)
+    distinct_count = len(matched_signals)
     word_count = max(len(_WORD_RE.findall(text)), 1)
     density = hit_count / word_count
     details["stem_hits"] = hit_count
+    details["stem_distinct"] = distinct_count
     details["stem_density"] = round(density, 4)
     details["matched_signals"] = matched_signals
 
-    if hit_count < cfg.min_stem_hits or density < cfg.min_stem_density:
+    req_hits = min_hits if min_hits is not None else (
+        DEFAULT_MATH_MIN_HITS if (norm_domain == "math" and config is None) else cfg.min_stem_hits
+    )
+    req_distinct = min_distinct_signals if min_distinct_signals is not None else (
+        DEFAULT_COSMOPEDIA_MIN_DISTINCT_SCIENCE_TERMS if is_cosmopedia else 0
+    )
+
+    if hit_count < req_hits or distinct_count < req_distinct or density < cfg.min_stem_density:
         return FilterResult(False, "rejected_low_stem_density", norm_domain, round(density, 4), details)
 
-    score = min(1.0, 0.4 + density * 3.0 + 0.05 * len(matched_signals))
+    score = min(1.0, 0.4 + density * 3.0 + 0.05 * distinct_count)
     return FilterResult(True, f"kept_{norm_domain}_text", norm_domain, round(score, 3), details)
 
 
@@ -889,7 +1314,7 @@ def filter_document(
     filename: str | None = None,
     config: FilterConfig | None = None,
     allowed_extensions: frozenset[str] = ALLOWED_EXTENSIONS,
-    signals: Sequence[str] = DEFAULT_STEM_POSITIVE_SIGNALS,
+    signals: Sequence[str] | None = None,
 ) -> FilterResult:
     """Route a document to the appropriate code or STEM-text filter gate."""
     norm = domain.lower().strip()
@@ -901,7 +1326,7 @@ def filter_document(
             config=config,
             allowed_extensions=allowed_extensions,
         )
-    if norm in ("math", "science", "sci"):
+    if norm in ("math", "science", "sci", "cosmopedia_sci", "cosmopedia"):
         return filter_stem_text_document(
             text=text,
             domain=norm,
@@ -1040,9 +1465,10 @@ class ExactAndNearDeduplicator:
         ngram: int = 5,
         num_perm: int = 128,
         threshold: float = 0.85,
-        window_size: int = 10_000,
+        window_size: int | None = 10_000,
         max_exact_hashes: int | None = None,
         use_datasketch: bool | None = None,
+        never_flush_window: bool = False,
     ) -> None:
         if ngram < 1:
             raise ValueError("ngram must be >= 1")
@@ -1050,13 +1476,14 @@ class ExactAndNearDeduplicator:
             raise ValueError("num_perm must be >= 1")
         if not (0.0 < threshold <= 1.0):
             raise ValueError("threshold must be in (0, 1]")
-        if window_size < 1:
+        if window_size is not None and window_size < 1:
             raise ValueError("window_size must be >= 1")
 
         self.ngram = ngram
         self.num_perm = num_perm
         self.threshold = threshold
         self.window_size = window_size
+        self.never_flush_window = bool(never_flush_window) or (window_size is None)
         self.max_exact_hashes = max_exact_hashes
         self._use_datasketch = _HAS_DATASKETCH if use_datasketch is None else (use_datasketch and _HAS_DATASKETCH)
         self.backend = "datasketch" if self._use_datasketch else "pure_python_fallback"
@@ -1082,8 +1509,12 @@ class ExactAndNearDeduplicator:
         shingles = make_shingles(text, ngram=self.ngram)
         if self._use_datasketch:
             mh = _DSMinHash(num_perm=self.num_perm)
-            for s in shingles:
-                mh.update(s)
+            if shingles:
+                if hasattr(mh, "update_batch"):
+                    mh.update_batch(list(shingles))
+                else:
+                    for s in shingles:
+                        mh.update(s)
             return mh
         mh = _FallbackMinHash(num_perm=self.num_perm)
         mh.update_batch(shingles)
@@ -1120,7 +1551,11 @@ class ExactAndNearDeduplicator:
         if self.max_exact_hashes is not None and len(self._exact_hashes) >= self.max_exact_hashes:
             self._exact_hashes.clear()
 
-        if self._window_count >= self.window_size:
+        if (
+            not self.never_flush_window
+            and self.window_size is not None
+            and self._window_count >= self.window_size
+        ):
             self.flush_window(flush_exact=False)
 
         key = f"doc_{self._doc_counter}"
@@ -1130,6 +1565,62 @@ class ExactAndNearDeduplicator:
         self._window_count += 1
         self.kept += 1
         return True, "unique"
+
+    def save_state(self, path: str | Path) -> Path:
+        """Atomically persist exact hashes, MinHash LSH state, and counters."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_name(target.name + ".tmp")
+        state = {
+            "ngram": self.ngram,
+            "num_perm": self.num_perm,
+            "threshold": self.threshold,
+            "window_size": self.window_size,
+            "never_flush_window": self.never_flush_window,
+            "max_exact_hashes": self.max_exact_hashes,
+            "backend": self.backend,
+            "exact_hashes": self._exact_hashes,
+            "lsh": self._lsh,
+            "window_count": self._window_count,
+            "doc_counter": self._doc_counter,
+            "seen": self.seen,
+            "kept": self.kept,
+            "exact_dups": self.exact_dups,
+            "near_dups": self.near_dups,
+            "window_flushes": self.window_flushes,
+        }
+        with tmp_path.open("wb") as fh:
+            pickle.dump(state, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        return target
+
+    @classmethod
+    def load_state(cls, path: str | Path) -> "ExactAndNearDeduplicator":
+        """Restore deduplicator state saved by :meth:`save_state`."""
+        with Path(path).open("rb") as fh:
+            state = pickle.load(fh)
+        use_ds = state.get("backend") == "datasketch"
+        obj = cls(
+            ngram=int(state["ngram"]),
+            num_perm=int(state["num_perm"]),
+            threshold=float(state["threshold"]),
+            window_size=state["window_size"],
+            max_exact_hashes=state.get("max_exact_hashes"),
+            use_datasketch=use_ds,
+            never_flush_window=bool(state.get("never_flush_window", False)),
+        )
+        obj._exact_hashes = state["exact_hashes"]
+        obj._lsh = state["lsh"]
+        obj._window_count = int(state["window_count"])
+        obj._doc_counter = int(state["doc_counter"])
+        obj.seen = int(state["seen"])
+        obj.kept = int(state["kept"])
+        obj.exact_dups = int(state["exact_dups"])
+        obj.near_dups = int(state["near_dups"])
+        obj.window_flushes = int(state["window_flushes"])
+        return obj
 
     def is_duplicate(self, text: str) -> bool:
         """Convenience wrapper returning True when text is an exact or near duplicate."""
@@ -1144,6 +1635,7 @@ class ExactAndNearDeduplicator:
             "exact_dups": self.exact_dups,
             "near_dups": self.near_dups,
             "window_size": self.window_size,
+            "never_flush_window": self.never_flush_window,
             "window_count": self._window_count,
             "window_flushes": self.window_flushes,
             "exact_hashes_cached": len(self._exact_hashes),
@@ -1657,7 +2149,7 @@ def iter_jsonl_records(
                     raise ValueError(f"Expected JSON object in {path}:{line_no}, got {type(row).__name__}")
 
                 text = str(row.get(text_field, "") or "")
-                filename = row.get(filename_field) or row.get("path")
+                filename = row.get(filename_field) or row.get("path") or row.get("file_path")
                 if filename is not None:
                     filename = str(filename)
 
@@ -1760,7 +2252,7 @@ def run_streaming_pipeline(
                 text_field = sel["text_field"]
                 for row in ds:
                     text = str(row.get(text_field, "") or "")
-                    filename = row.get("path") or row.get("filename")
+                    filename = row.get("path") or row.get("filename") or row.get("file_path")
                     yield {
                         "text": text,
                         "domain": domain,
@@ -1800,6 +2292,9 @@ def run_streaming_pipeline(
                     source=source,
                 )
                 continue
+
+            if domain.lower().strip() in ("python", "py", "c", "cpp", "c++", "c_cpp", "javascript", "js"):
+                text = strip_leading_license_comments(text)
 
             unique, dup_reason = deduper.check_and_add(text)
             if not unique:
