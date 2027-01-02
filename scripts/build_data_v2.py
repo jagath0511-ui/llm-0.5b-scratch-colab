@@ -26,6 +26,7 @@ import random
 import re
 import shutil
 import sys
+import zipfile
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
@@ -603,6 +604,35 @@ def split_train_val_files(files: Sequence[str], val_files: int) -> tuple[list[st
     return list(ordered[:-val_files]), list(ordered[-val_files:])
 
 
+def _iter_camel_ai_zip(
+    name: str,
+    revision: str,
+    zip_filename: str,
+) -> Iterator[dict[str, Any]]:
+    """Download (via HF hub cache) and stream JSON dict entries from a camel-ai zip archive."""
+    from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+    zip_path = hf_hub_download(
+        repo_id=name,
+        filename=zip_filename,
+        repo_type="dataset",
+        revision=revision,
+    )
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        members = sorted(
+            n for n in zf.namelist() if n.endswith(".json") and not n.startswith("__MACOSX/")
+        )
+        for member in members:
+            try:
+                raw = zf.read(member).decode("utf-8")
+                obj = json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            yield obj
+
+
 def open_source_stream(
     source: Mapping[str, Any],
     *,
@@ -611,8 +641,6 @@ def open_source_stream(
     shuffle_buffer_size: int = 10_000,
 ) -> Iterator[dict[str, Any]]:
     """Open a streaming HF dataset iterator with strict train/val isolation."""
-    import datasets as hf_datasets  # type: ignore[import-not-found]
-
     name = str(source["name"])
     config = source.get("config")
     split = str(source.get("split", "train"))
@@ -620,6 +648,8 @@ def open_source_stream(
     val_strategy = str(source.get("val_strategy", "last_n_files"))
 
     if val_strategy == "last_n_files":
+        import datasets as hf_datasets  # type: ignore[import-not-found]
+
         val_files = int(source.get("val_files", 1))
         data_file_prefix = source.get("data_file_prefix")
         all_files = _list_repo_data_files(
@@ -656,6 +686,27 @@ def open_source_stream(
 
     if val_strategy == "topic_hash":
         mod = int(source.get("val_topic_mod", 20))
+        filter_kind = str(source.get("filter_kind", "")).lower().strip()
+        zip_filename = source.get("zip_file") or f"{name.split('/')[-1]}.zip"
+        if zip_filename and (filter_kind == "camel_ai" or source.get("zip_file")):
+            rows_iter = _iter_camel_ai_zip(name, revision, str(zip_filename))
+            if is_val:
+                for row in rows_iter:
+                    _, topic_key = format_camel_ai_row(row)
+                    if is_topic_in_val(topic_key, mod=mod):
+                        yield row
+            else:
+                train_rows: list[dict[str, Any]] = []
+                for row in rows_iter:
+                    _, topic_key = format_camel_ai_row(row)
+                    if not is_topic_in_val(topic_key, mod=mod):
+                        train_rows.append(row)
+                random.Random(shuffle_seed).shuffle(train_rows)
+                yield from train_rows
+            return
+
+        import datasets as hf_datasets  # type: ignore[import-not-found]
+
         ds = hf_datasets.load_dataset(
             name,
             name=config,

@@ -1290,3 +1290,111 @@ def test_build_one_source_progress_prints(
     out = capsys.readouterr().out.strip().splitlines()
     assert any("[train] prog_src: 0/10 (0.0%) | processed=2,000 | kept=0" in line for line in out)
     assert any("processed=2,001 | kept=1" in line for line in out)
+
+
+def test_camel_ai_zip_loader_isolation_and_deterministic_shuffle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import random
+    import types
+    import zipfile
+
+    from scripts.build_data_v2 import (
+        _iter_camel_ai_zip,
+        is_topic_in_val,
+        load_v2_config,
+        open_source_stream,
+    )
+
+    # Confirm explicit zip_file configuration on all 3 camel_* entries.
+    cfg = load_v2_config(REPO_ROOT / "configs" / "data_mixture_v2.yaml")
+    by_id = {s["id"]: s for s in cfg["sources"]}
+    assert by_id["camel_physics"]["zip_file"] == "physics.zip"
+    assert by_id["camel_chemistry"]["zip_file"] == "chemistry.zip"
+    assert by_id["camel_biology"]["zip_file"] == "biology.zip"
+
+    # Build a deterministic set of val and train topics for mod=20.
+    val_topics: list[str] = []
+    train_topics: list[str] = []
+    idx = 0
+    while len(val_topics) < 4 or len(train_topics) < 20:
+        topic = f"topic_{idx:04d}"
+        idx += 1
+        if is_topic_in_val(topic, mod=20):
+            if len(val_topics) < 4:
+                val_topics.append(topic)
+        else:
+            if len(train_topics) < 20:
+                train_topics.append(topic)
+
+    # Write zip with intentionally unsorted member names plus entries to skip.
+    zip_path = tmp_path / "physics.zip"
+    entries: list[tuple[str, dict[str, str]]] = []
+    for i, t in enumerate(val_topics):
+        entries.append((f"val_{i:03d}.json", {"sub_topic": t, "message_1": f"VQ{i}", "message_2": f"VA{i}"}))
+    for i, t in enumerate(train_topics):
+        entries.append((f"train_{i:03d}.json", {"sub_topic": t, "message_1": f"TQ{i}", "message_2": f"TA{i}"}))
+
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for member, payload in reversed(entries):
+            zf.writestr(member, json.dumps(payload))
+        zf.writestr("__MACOSX/._ignored.json", json.dumps({"sub_topic": "junk", "message_1": "x", "message_2": "y"}))
+        zf.writestr("malformed.json", "{not valid json")
+        zf.writestr("non_utf8.json", b"\xff\xfe\x00\x01")
+        zf.writestr("list_entry.json", json.dumps(["not", "a", "dict"]))
+        zf.writestr("README.txt", "ignore me")
+
+    download_calls: list[tuple[str, str, str, str]] = []
+
+    def _fake_hf_hub_download(repo_id: str, filename: str, repo_type: str, revision: str) -> str:
+        download_calls.append((repo_id, filename, repo_type, revision))
+        return str(zip_path)
+
+    def _fail_load_dataset(*args, **kwargs):
+        raise AssertionError("datasets.load_dataset must not be called for camel-ai zip sources")
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(hf_hub_download=_fake_hf_hub_download))
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_fail_load_dataset))
+
+    rev = "a7a962cb4da69bc7c9d1a41231066cffc5eec93d"
+    src = {
+        "id": "camel_physics",
+        "name": "camel-ai/physics",
+        "zip_file": "physics.zip",
+        "revision": rev,
+        "domain": "sci",
+        "filter_kind": "camel_ai",
+        "val_strategy": "topic_hash",
+        "val_topic_mod": 20,
+    }
+
+    # Direct helper yields only valid JSON dicts in sorted member name order.
+    direct_rows = list(_iter_camel_ai_zip("camel-ai/physics", rev, "physics.zip"))
+    sorted_expected_all = [payload for _, payload in sorted(entries, key=lambda kv: kv[0])]
+    assert direct_rows == sorted_expected_all
+    assert download_calls == [("camel-ai/physics", "physics.zip", "dataset", rev)]
+
+    # Val: isolated, sorted order, no shuffle.
+    val_rows = list(open_source_stream(src, is_val=True, shuffle_seed=42))
+    expected_val = [p for m, p in sorted(entries, key=lambda kv: kv[0]) if m.startswith("val_")]
+    assert val_rows == expected_val
+
+    # Train: isolated, deterministically shuffled across the whole dataset.
+    train_rows_1 = list(open_source_stream(src, is_val=False, shuffle_seed=42))
+    train_rows_2 = list(open_source_stream(src, is_val=False, shuffle_seed=42))
+    expected_train_sorted = [p for m, p in sorted(entries, key=lambda kv: kv[0]) if m.startswith("train_")]
+    expected_train_shuffled = list(expected_train_sorted)
+    random.Random(42).shuffle(expected_train_shuffled)
+
+    assert train_rows_1 == expected_train_shuffled
+    assert train_rows_2 == expected_train_shuffled
+    assert train_rows_1 != expected_train_sorted
+    assert {r["sub_topic"] for r in val_rows}.isdisjoint({r["sub_topic"] for r in train_rows_1})
+
+    # Also verify fallback zip name derivation when zip_file is omitted on camel_ai.
+    src_inferred = {k: v for k, v in src.items() if k != "zip_file"}
+    download_calls.clear()
+    inferred_val = list(open_source_stream(src_inferred, is_val=True, shuffle_seed=42))
+    assert inferred_val == expected_val
+    assert download_calls == [("camel-ai/physics", "physics.zip", "dataset", rev)]
